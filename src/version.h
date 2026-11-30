@@ -1,7 +1,7 @@
 #ifndef BS_VERSION_H
 #define BS_VERSION_H
 
-#define BS_VERSION "1.00"
+#define BS_VERSION "1.01"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_VITA_PORT "PS Vita"

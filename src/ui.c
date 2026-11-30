@@ -1,12 +1,10 @@
 #include "ui.h"
+#include "ftext.h"
 #include "version.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static vita2d_font *g_reg;
-static vita2d_font *g_bold;
 
 #define UI_FONT_SCALE 1.35f
 
@@ -29,23 +27,13 @@ static void ui_ring(float cx, float cy, float r, float th,
 
 int ui_init(void)
 {
-    g_reg = vita2d_load_font_file(BS_FONT_PATH);
-    if (!g_reg) return -1;
-    g_bold = vita2d_load_font_file(BS_FONT_BOLD_PATH);
-    if (!g_bold) g_bold = g_reg;
-    return 0;
+    return ftext_init(BS_FONT_PATH, BS_FONT_BOLD_PATH);
 }
 
 void ui_exit(void)
 {
-    if (g_bold && g_bold != g_reg) vita2d_free_font(g_bold);
-    if (g_reg) vita2d_free_font(g_reg);
-    g_bold = NULL;
-    g_reg = NULL;
+    ftext_exit();
 }
-
-vita2d_font *ui_regular(void) { return g_reg; }
-vita2d_font *ui_bold(void) { return g_bold; }
 
 void ui_rect(float x, float y, float w, float h, unsigned int color)
 {
@@ -137,16 +125,14 @@ void ui_spinner(float cx, float cy, float radius, unsigned int color, float phas
 
 void ui_text(float x, float y, float size, unsigned int color, const char *text)
 {
-    if (!g_reg || !text || !text[0]) return;
-    vita2d_font_draw_text(g_reg, (int)x, (int)y, color,
-                          (unsigned int)fs(size), text);
+    if (!text || !text[0]) return;
+    ftext_draw(0, (int)x, (int)y, color, (unsigned int)fs(size), text);
 }
 
 void ui_text_bold(float x, float y, float size, unsigned int color, const char *text)
 {
-    if (!g_bold || !text || !text[0]) return;
-    vita2d_font_draw_text(g_bold, (int)x, (int)y, color,
-                          (unsigned int)fs(size), text);
+    if (!text || !text[0]) return;
+    ftext_draw(1, (int)x, (int)y, color, (unsigned int)fs(size), text);
 }
 
 void ui_text_top(float x, float top, float size, unsigned int color, const char *text)
@@ -179,14 +165,14 @@ void ui_text_right(float rx, float y, float size, unsigned int color, const char
 
 int ui_text_width(float size, const char *text)
 {
-    if (!g_reg || !text) return 0;
-    return vita2d_font_text_width(g_reg, (unsigned int)fs(size), text);
+    if (!text) return 0;
+    return ftext_width(0, (unsigned int)fs(size), text);
 }
 
 int ui_text_width_bold(float size, const char *text)
 {
-    if (!g_bold || !text) return 0;
-    return vita2d_font_text_width(g_bold, (unsigned int)fs(size), text);
+    if (!text) return 0;
+    return ftext_width(1, (unsigned int)fs(size), text);
 }
 
 static size_t utf8_next(const char *s)
@@ -356,22 +342,22 @@ float ui_key_hint(float x, float y, const char *key, const char *label,
         return 26.0f + ui_text_width(12.0f, label);
     }
     if (key && strcmp(key, "STA") == 0) {
-        ui_round_rect(x + 1.0f, y + 4.0f, 17.0f, 6.5f, 3.2f, key_color);
+        ui_round_border(x + 1.0f, y + 4.0f, 17.0f, 6.5f, 3.2f, 1.2f, key_color, 0x66120D09);
         ui_text_top(x + 26.0f, y + 1.0f, 12.0f, C_MUTED, label);
         return 26.0f + ui_text_width(12.0f, label);
     }
     if (key && strcmp(key, "SEL") == 0) {
-        ui_round_rect(x + 2.5f, y + 4.5f, 14.0f, 5.5f, 2.7f, key_color);
+        ui_round_border(x + 2.5f, y + 4.5f, 14.0f, 5.5f, 2.7f, 1.2f, key_color, 0x66120D09);
         ui_text_top(x + 24.0f, y + 1.0f, 12.0f, C_MUTED, label);
         return 24.0f + ui_text_width(12.0f, label);
     }
     if (key && (strcmp(key, "L") == 0 || strcmp(key, "R") == 0 ||
                 strcmp(key, "L/R") == 0)) {
         if (key[2] == '/') {
-            ui_round_rect(x + 1.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, key_color);
-            ui_round_rect(x + 19.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, key_color);
+            ui_round_border(x + 1.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
+            ui_round_border(x + 19.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
         } else {
-            ui_round_rect(x + 1.0f, y + 2.0f, 18.0f, 9.0f, 4.5f, key_color);
+            ui_round_border(x + 1.0f, y + 2.0f, 18.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
         }
         ui_text_top(x + 42.0f, y + 1.0f, 12.0f, C_MUTED, label);
         return 42.0f + ui_text_width(12.0f, label);

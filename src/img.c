@@ -1,9 +1,13 @@
 #include "img.h"
 #include "net.h"
+#include "fileio.h"
+#include "version.h"
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 int img_fetch(const char *url, unsigned char **out, size_t *len,
               size_t cap, int timeout_s)
@@ -62,6 +66,42 @@ static SceUID g_thread = -1;
 static volatile int g_run;
 static int g_started;
 
+#define ICON_CACHE_DIR BS_DATA_DIR "/icons"
+
+static void icon_cache_path(const char *url, char *out, size_t cap)
+{
+    unsigned int h = 2166136261u;
+    const unsigned char *p = (const unsigned char *)url;
+    while (*p) {
+        h ^= *p++;
+        h *= 16777619u;
+    }
+    snprintf(out, cap, ICON_CACHE_DIR "/%08x.img", h);
+}
+
+static int icon_cache_read(const char *url, unsigned char **out, size_t *len)
+{
+    char path[256];
+    char *data;
+    size_t n = 0;
+    icon_cache_path(url, path, sizeof(path));
+    data = bs_read_file(path, 512 * 1024, &n);
+    if (!data || n == 0) {
+        free(data);
+        return -1;
+    }
+    *out = (unsigned char *)data;
+    *len = n;
+    return 0;
+}
+
+static void icon_cache_write(const char *url, const unsigned char *data, size_t len)
+{
+    char path[256];
+    icon_cache_path(url, path, sizeof(path));
+    img_write_file(path, data, len);
+}
+
 static int icon_find(const char *url)
 {
     int i;
@@ -93,7 +133,16 @@ static int icon_thread(SceSize args, void *argp)
             sceKernelDelayThread(25000);
             continue;
         }
+        if (icon_cache_read(url, &raw, &len) == 0) {
+            sceKernelLockMutex(g_lock, 1, NULL);
+            g_slots[idx].raw = raw;
+            g_slots[idx].raw_len = len;
+            g_slots[idx].state = 3;
+            sceKernelUnlockMutex(g_lock, 1);
+            continue;
+        }
         if (img_fetch(url, &raw, &len, 512 * 1024, 20) == 0 && raw && len) {
+            icon_cache_write(url, raw, len);
             sceKernelLockMutex(g_lock, 1, NULL);
             g_slots[idx].raw = raw;
             g_slots[idx].raw_len = len;
@@ -113,6 +162,10 @@ void icons_init(void)
 {
     if (g_started) return;
     memset(g_slots, 0, sizeof(g_slots));
+    mkdir(BS_DATA_DIR, 0777);
+    mkdir(ICON_CACHE_DIR, 0777);
+    sceIoMkdir(BS_DATA_DIR, 0777);
+    sceIoMkdir(ICON_CACHE_DIR, 0777);
     g_lock = sceKernelCreateMutex("bs_icon_lock", 0, 0, NULL);
     if (g_lock < 0) return;
     g_run = 1;

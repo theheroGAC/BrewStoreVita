@@ -411,6 +411,23 @@ int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
     return 0;
 }
 
+int vpk_uninstall(const char *title_id)
+{
+    char path[128];
+    const char *p;
+    size_t n;
+    if (!title_id) return -1;
+    n = strlen(title_id);
+    if (n == 0 || n > 15) return -1;
+    for (p = title_id; *p; p++) {
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || *p == '_'))
+            return -1;
+    }
+    snprintf(path, sizeof(path), "ux0:app/%s", title_id);
+    remove_dir_recursive(path);
+    return 0;
+}
+
 int vpk_launch_title(const char *title_id)
 {
     char uri[128];

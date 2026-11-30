@@ -12,6 +12,7 @@ typedef void (*InstallProgressCallback)(int state_percentage, const char* status
 int vpk_install(const char* vpk_path, InstallProgressCallback callback);
 int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap);
 int vpk_launch_title(const char *title_id);
+int vpk_uninstall(const char *title_id);
 void vpk_cleanup_temporary_files(void);
 
 #ifdef __cplusplus

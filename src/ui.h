@@ -56,8 +56,6 @@ enum {
 
 int ui_init(void);
 void ui_exit(void);
-vita2d_font *ui_regular(void);
-vita2d_font *ui_bold(void);
 
 void ui_rect(float x, float y, float w, float h, unsigned int color);
 void ui_round_rect(float x, float y, float w, float h, float r, unsigned int color);
