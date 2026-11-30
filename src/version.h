@@ -1,0 +1,29 @@
+#ifndef BS_VERSION_H
+#define BS_VERSION_H
+
+#define BS_VERSION "1.00"
+#define BS_APP_NAME "BrewStore"
+#define BS_AUTHOR "Richard (Saber)"
+#define BS_VITA_PORT "PS Vita"
+#define BS_TITLE_ID "BREWSVITA"
+
+#define BS_APP_DIR "app0:"
+#define BS_FONT_PATH BS_APP_DIR "assets/Poppins-Regular.ttf"
+#define BS_FONT_BOLD_PATH BS_APP_DIR "assets/Poppins-SemiBold.ttf"
+#define BS_CA_PATH BS_APP_DIR "assets/cacert.pem"
+#define BS_ICON_PATH BS_APP_DIR "assets/icon0.png"
+
+#define BS_DATA_DIR "ux0:data/BrewStore"
+#define BS_PACKAGES_DIR "ux0:pkgs"
+#define BS_GAME_ROOT "ux0:app"
+#define BS_LOG_PATH BS_DATA_DIR "/brewstore.log"
+
+#define BS_QUEUE_PATH BS_DATA_DIR "/queue.txt"
+#define BS_FAVS_PATH BS_DATA_DIR "/favorites.txt"
+#define BS_PINS_PATH BS_DATA_DIR "/pins.txt"
+#define BS_INDEX_PATH BS_DATA_DIR "/index.txt"
+#define BS_SETTINGS_PATH BS_DATA_DIR "/settings.txt"
+#define BS_VISIT_PATH BS_DATA_DIR "/last_visit.txt"
+#define BS_SHOTS_DIR BS_DATA_DIR "/shots"
+
+#endif

@@ -1,0 +1,496 @@
+#include "net.h"
+#include "sha256.h"
+#include <curl/curl.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/sysmodule.h>
+#include <pthread.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <stdint.h>
+
+static int g_ready;
+static long g_dl_http;
+static int g_dl_curl;
+static int g_dl_errno;
+static char g_dl_curl_err[96];
+static char g_ca[512];
+static char g_net_mem[2 * 1024 * 1024] __attribute__((aligned(64)));
+
+static const char *store_ua(void)
+{
+    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+           "AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/120.0.0.0 Safari/537.36";
+}
+
+int bs_net_ready(void)
+{
+    return g_ready;
+}
+
+int bs_net_init(const char *ca_path)
+{
+    FILE *f;
+    SceNetInitParam p;
+    int i;
+    if (g_ready) return 0;
+    if (!ca_path) return -2;
+    if (snprintf(g_ca, sizeof(g_ca), "%s", ca_path) >= (int)sizeof(g_ca))
+        return -2;
+    f = fopen(g_ca, "rb");
+    if (!f) return -2;
+    fclose(f);
+    sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    memset(&p, 0, sizeof(p));
+    p.memory = g_net_mem;
+    p.size = sizeof(g_net_mem);
+    p.flags = 0;
+    if (sceNetInit(&p) < 0) return -1;
+    if (sceNetCtlInit() < 0) {
+        sceNetTerm();
+        return -1;
+    }
+    for (i = 0; i < 50; i++) {
+        int state = 0;
+        if (sceNetCtlInetGetState(&state) < 0) break;
+        if (state == SCE_NETCTL_STATE_CONNECTED) break;
+        sceKernelDelayThread(100000);
+    }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        sceNetCtlTerm();
+        sceNetTerm();
+        return -3;
+    }
+    g_ready = 1;
+    return 0;
+}
+
+void bs_net_shutdown(void)
+{
+    if (!g_ready) return;
+    curl_global_cleanup();
+    sceNetCtlTerm();
+    sceNetTerm();
+    g_ready = 0;
+}
+
+static CURL *easy_new(const char *url, long timeout)
+{
+    CURL *c = curl_easy_init();
+    if (!c) return NULL;
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(c, CURLOPT_AUTOREFERER, 1L);
+    curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, store_ua());
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 12L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_CAINFO, g_ca);
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
+    return c;
+}
+
+typedef struct { char *buf; size_t len, cap; int over; } MemBuf;
+
+static size_t mem_write(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    MemBuf *m = (MemBuf *)userdata;
+    size_t n = size * nmemb;
+    if (m->len + n >= m->cap) { m->over = 1; return 0; }
+    memcpy(m->buf + m->len, ptr, n);
+    m->len += n;
+    m->buf[m->len] = 0;
+    return n;
+}
+
+int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
+{
+    MemBuf mem;
+    CURL *c;
+    CURLcode rc;
+    struct curl_slist *hdr = NULL;
+    if (!g_ready || !url || !buf || cap < 2) return -1;
+    mem.buf = buf; mem.len = 0; mem.cap = cap; mem.over = 0;
+    buf[0] = 0;
+    c = easy_new(url, 30L);
+    if (!c) return -1;
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
+    hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,*/*;q=0.8");
+    hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9,it;q=0.8");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+    rc = curl_easy_perform(c);
+    if (http_code)
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
+    curl_slist_free_all(hdr);
+    curl_easy_cleanup(c);
+    if (mem.over) return -2;
+    if (rc != CURLE_OK) return -1;
+    if (mem.len > (size_t)0x7FFFFFFF) return -2;
+    return (int)mem.len;
+}
+
+typedef struct {
+    unsigned char *buf;
+    size_t len, cap, limit;
+    int over;
+} GrowBuf;
+
+static size_t grow_write(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    GrowBuf *m = (GrowBuf *)userdata;
+    size_t n = size * nmemb;
+    if (m->len + n > m->limit) { m->over = 1; return 0; }
+    if (m->len + n > m->cap) {
+        size_t want = m->cap ? m->cap : 65536;
+        unsigned char *nb;
+        while (want < m->len + n) want *= 2;
+        nb = (unsigned char *)realloc(m->buf, want);
+        if (!nb) { m->over = 1; return 0; }
+        m->buf = nb;
+        m->cap = want;
+    }
+    memcpy(m->buf + m->len, ptr, n);
+    m->len += n;
+    return n;
+}
+
+int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
+                     size_t cap, long *http_code, int timeout_s)
+{
+    GrowBuf mem;
+    CURL *c;
+    CURLcode rc;
+    if (!g_ready || !url || !out || !len_out || cap == 0) return -1;
+    *out = NULL;
+    *len_out = 0;
+    memset(&mem, 0, sizeof(mem));
+    mem.limit = cap;
+    c = easy_new(url, timeout_s > 0 ? timeout_s : 45L);
+    if (!c) return -1;
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, grow_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
+    rc = curl_easy_perform(c);
+    if (rc == CURLE_OK && http_code)
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
+    curl_easy_cleanup(c);
+    if (mem.over) {
+        free(mem.buf);
+        return -2;
+    }
+    if (rc != CURLE_OK) {
+        free(mem.buf);
+        return -1;
+    }
+    if (!mem.buf) {
+        mem.buf = (unsigned char *)malloc(1);
+        if (!mem.buf) return -1;
+    }
+    *out = mem.buf;
+    *len_out = mem.len;
+    return 0;
+}
+
+#define BS_DL_HARD_CAP (1024LL * 1024LL * 1024LL)
+
+typedef struct {
+    FILE *f;
+    BS_SHA256_CTX sha;
+    long long base;
+    long long written;
+    long long cl_seen;
+    int io_error;
+    int io_errno;
+    int range_bad;
+    int cap_hit;
+    long http_code;
+    BsProgressFn progress;
+    void *progress_ctx;
+    int cancel;
+} DlState;
+
+static size_t dl_header(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    DlState *d = (DlState *)userdata;
+    size_t n = size * nmemb;
+    if (d->base > 0 && n >= 5 && memcmp(ptr, "HTTP/", 5) == 0) {
+        char line[128];
+        size_t ln = n < sizeof(line) - 1 ? n : sizeof(line) - 1;
+        memcpy(line, ptr, ln);
+        line[ln] = 0;
+        if (strstr(line, " 200 ") != NULL || strstr(line, " 200\r") != NULL ||
+            strstr(line, " 200\n") != NULL) d->range_bad = 1;
+    }
+    if (d->base > 0 && n > 15 && memcmp(ptr, "Content-Range:", 14) == 0) {
+        char line[128];
+        long long start = -1;
+        size_t ln = n < sizeof(line) - 1 ? n : sizeof(line) - 1;
+        memcpy(line, ptr, ln);
+        line[ln] = 0;
+        if (sscanf(line + 14, " bytes %lld-", &start) == 1 && start != d->base)
+            d->range_bad = 1;
+    }
+    return n;
+}
+
+static size_t dl_write(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    DlState *d = (DlState *)userdata;
+    size_t n = size * nmemb;
+    if (d->range_bad) return 0;
+    if (d->base + d->written + (long long)n > BS_DL_HARD_CAP) return 0;
+    if (fwrite(ptr, 1, n, d->f) != n) {
+        d->io_error = 1;
+        d->io_errno = errno;
+        return 0;
+    }
+    bs_sha256_update(&d->sha, (const unsigned char *)ptr, n);
+    d->written += (long long)n;
+    return n;
+}
+
+static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                       curl_off_t ultotal, curl_off_t ulnow)
+{
+    DlState *d = (DlState *)clientp;
+    long long total;
+    (void)ultotal; (void)ulnow;
+    if (dltotal >= 0) d->cl_seen = (long long)dltotal;
+    total = dltotal > 0 ? d->base + (long long)dltotal : -1;
+    if (total > BS_DL_HARD_CAP) { d->cap_hit = 1; return 1; }
+    if (d->progress &&
+        d->progress(d->progress_ctx, d->base + (long long)dlnow, total))
+        d->cancel = 1;
+    return d->cancel ? 1 : 0;
+}
+
+static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha)
+{
+    unsigned char chunk[65536];
+    long long total = 0;
+    FILE *f;
+    f = fopen(part_path, "rb");
+    if (!f) return -1;
+    for (;;) {
+        size_t n = fread(chunk, 1, sizeof(chunk), f);
+        if (n > 0) {
+            bs_sha256_update(sha, chunk, n);
+            total += (long long)n;
+        }
+        if (n < sizeof(chunk)) {
+            if (ferror(f)) { fclose(f); return -1; }
+            break;
+        }
+    }
+    fclose(f);
+    return total;
+}
+
+long bs_net_last_http(void)
+{
+    return g_dl_http;
+}
+
+int bs_net_last_curl(void)
+{
+    return g_dl_curl;
+}
+
+const char *bs_net_last_curl_err(void)
+{
+    return g_dl_curl_err;
+}
+
+int bs_net_last_errno(void)
+{
+    return g_dl_errno;
+}
+
+static int dl_is_transient(CURLcode rc)
+{
+    return rc == CURLE_COULDNT_RESOLVE_HOST ||
+           rc == CURLE_COULDNT_CONNECT ||
+           rc == CURLE_OPERATION_TIMEDOUT ||
+           rc == CURLE_SSL_CONNECT_ERROR ||
+           rc == CURLE_SEND_ERROR ||
+           rc == CURLE_RECV_ERROR ||
+           rc == CURLE_PARTIAL_FILE ||
+           rc == CURLE_WRITE_ERROR ||
+           rc == CURLE_HTTP2;
+}
+
+static int dl_retry_wait(void)
+{
+    sceKernelDelayThread(1000000);
+    return 0;
+}
+
+int bs_net_download(const char *url, const char *part_path,
+                    BsProgressFn progress, void *progress_ctx,
+                    char sha_hex_out[65])
+{
+    DlState d;
+    CURL *c;
+    CURLcode rc;
+    uint8_t hash[32];
+    struct stat st;
+    struct curl_slist *hdr = NULL;
+    int attempt;
+    int max_attempts = 5;
+    g_dl_http = 0;
+    g_dl_curl = 0;
+    g_dl_errno = 0;
+    g_dl_curl_err[0] = 0;
+    if (!g_ready || !url || !part_path || !sha_hex_out) return BS_DL_ERR_TRANSPORT;
+    memset(&d, 0, sizeof(d));
+    d.progress = progress;
+    d.progress_ctx = progress_ctx;
+    d.cl_seen = -1;
+    bs_sha256_init(&d.sha);
+    d.base = 0;
+
+    if (stat(part_path, &st) == 0 && st.st_size > 0) {
+        long long have = (long long)st.st_size;
+        if (hash_existing(part_path, &d.sha) == have)
+            d.base = have;
+        else
+            bs_sha256_init(&d.sha);
+    }
+
+    for (attempt = 0; attempt < max_attempts; attempt++) {
+        if (attempt > 0) {
+            long long have = -1;
+            if (stat(part_path, &st) == 0 && st.st_size > 0)
+                have = (long long)st.st_size;
+            if (have > 0) {
+                bs_sha256_init(&d.sha);
+                if (hash_existing(part_path, &d.sha) == have)
+                    d.base = have;
+                else {
+                    bs_sha256_init(&d.sha);
+                    d.base = 0;
+                    remove(part_path);
+                }
+            } else {
+                d.base = 0;
+                remove(part_path);
+            }
+            d.written = 0;
+            d.io_error = 0;
+            d.io_errno = 0;
+            d.range_bad = 0;
+            d.cap_hit = 0;
+            d.http_code = 0;
+            d.cl_seen = -1;
+            d.cancel = 0;
+        }
+
+        d.f = fopen(part_path, d.base > 0 ? "ab" : "wb");
+        if (!d.f) {
+            g_dl_errno = errno;
+            return BS_DL_ERR_OPEN;
+        }
+        c = easy_new(url, 1800L);
+        if (!c) { fclose(d.f); return BS_DL_ERR_TRANSPORT; }
+        curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
+        curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https,http");
+        if (d.base > 0)
+            curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)d.base);
+        hdr = curl_slist_append(hdr, "Accept: */*");
+        hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9");
+        curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+        curl_easy_setopt(c, CURLOPT_REFERER, "https://store.brewology.com/");
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_header);
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &d);
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, dl_xferinfo);
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &d);
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 512L);
+        curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+        rc = curl_easy_perform(c);
+        {
+            curl_off_t cl = -1;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &d.http_code);
+            curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl);
+            if (cl >= 0) d.cl_seen = (long long)cl;
+        }
+        g_dl_http = d.http_code;
+        g_dl_curl = (int)rc;
+        snprintf(g_dl_curl_err, sizeof(g_dl_curl_err), "%s",
+                 curl_easy_strerror(rc));
+        curl_slist_free_all(hdr);
+        hdr = NULL;
+        curl_easy_cleanup(c);
+        if (fclose(d.f) != 0) {
+            if (rc == CURLE_OK) {
+                rc = CURLE_WRITE_ERROR;
+                d.io_errno = errno;
+            }
+        }
+        if (d.cancel) return BS_DL_CANCELLED;
+        if (d.io_error || d.io_errno) {
+            g_dl_errno = d.io_errno;
+            return BS_DL_ERR_IO;
+        }
+        if (d.range_bad) {
+            if (attempt + 1 < max_attempts) {
+                remove(part_path);
+                continue;
+            }
+            return BS_DL_ERR_RANGE;
+        }
+        if (d.cap_hit) return BS_DL_ERR_SIZE;
+        if (rc != CURLE_OK) {
+            if (attempt + 1 < max_attempts && dl_is_transient(rc)) {
+                dl_retry_wait();
+                continue;
+            }
+            return BS_DL_ERR_TRANSPORT;
+        }
+        if (d.base > 0 && d.http_code == 416 && d.written == 0) {
+            bs_sha256_final(&d.sha, hash);
+            bs_sha256_hex(hash, sha_hex_out);
+            return BS_DL_OK;
+        }
+        if (d.base > 0 && d.http_code != 206) {
+            if (attempt + 1 < max_attempts) {
+                remove(part_path);
+                continue;
+            }
+            return BS_DL_ERR_RANGE;
+        }
+        if (d.base == 0 && d.http_code != 200) {
+            if (attempt + 1 < max_attempts &&
+                (d.http_code == 429 || d.http_code >= 500)) {
+                dl_retry_wait();
+                continue;
+            }
+            return BS_DL_ERR_HTTP;
+        }
+        {
+            long long expected_total = bs_dl_expected_total(d.base, d.cl_seen);
+            if (!bs_dl_size_matches(expected_total, d.base + d.written))
+                return BS_DL_ERR_SIZE;
+        }
+        bs_sha256_final(&d.sha, hash);
+        bs_sha256_hex(hash, sha_hex_out);
+        return BS_DL_OK;
+    }
+    return BS_DL_ERR_TRANSPORT;
+}

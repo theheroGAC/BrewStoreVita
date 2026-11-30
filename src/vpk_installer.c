@@ -1,0 +1,427 @@
+#include "vpk_installer.h"
+#include "vpk_zip.h"
+#include "head_bin.h"
+#include "sha1.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <psp2/promoterutil.h>
+#include <psp2/appmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/sysmodule.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/io/dirent.h>
+#include <zip.h>
+
+#ifndef SCE_SYSMODULE_INTERNAL_PAF
+#define SCE_SYSMODULE_INTERNAL_PAF ((SceSysmoduleInternalModuleId)0x80000008)
+#endif
+
+#ifndef SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL
+#define SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL ((SceSysmoduleInternalModuleId)0x80000024)
+#endif
+
+#define TEMP_INSTALL_DIR "ux0:ptmp/pkg"
+
+#define ntohl __builtin_bswap32
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t key_table_start;
+    uint32_t data_table_start;
+    uint32_t num_entries;
+} SfoHeader;
+
+typedef struct {
+    uint16_t key_offset;
+    uint8_t  data_type;
+    uint8_t  alignment;
+    uint32_t data_len;
+    uint32_t max_len;
+    uint32_t data_offset;
+} SfoEntry;
+
+static int loadScePaf(void) {
+    static uint32_t argp[] = { 0x180000, -1, -1, 1, -1, -1 };
+    int result = -1;
+    uint32_t buf[4];
+    buf[0] = sizeof(buf);
+    buf[1] = (uint32_t)&result;
+    buf[2] = -1;
+    buf[3] = -1;
+    return sceSysmoduleLoadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, sizeof(argp), argp, (const SceSysmoduleOpt *)buf);
+}
+
+static int unloadScePaf(void) {
+    uint32_t buf = 0;
+    return sceSysmoduleUnloadModuleInternalWithArg(SCE_SYSMODULE_INTERNAL_PAF, 0, NULL, (const SceSysmoduleOpt *)&buf);
+}
+
+static void remove_dir_recursive(const char* path) {
+    SceUID dfd = sceIoDopen(path);
+    if (dfd < 0) return;
+    SceIoDirent dir;
+    memset(&dir, 0, sizeof(dir));
+    while (sceIoDread(dfd, &dir) > 0) {
+        if (strcmp(dir.d_name, ".") == 0 || strcmp(dir.d_name, "..") == 0) continue;
+        char subpath[512];
+        snprintf(subpath, sizeof(subpath), "%s/%s", path, dir.d_name);
+        if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
+            remove_dir_recursive(subpath);
+        } else {
+            sceIoRemove(subpath);
+        }
+    }
+    sceIoDclose(dfd);
+    sceIoRmdir(path);
+}
+
+static int getSfoString(void* buffer, const char* name, char* string, int length) {
+    SfoHeader* header = (SfoHeader*)buffer;
+    SfoEntry* entries = (SfoEntry*)((uint8_t*)buffer + sizeof(SfoHeader));
+
+    if (header->magic != 0x46535000)
+        return -1;
+
+    for (uint32_t i = 0; i < header->num_entries; i++) {
+        if (strcmp((char*)buffer + header->key_table_start + entries[i].key_offset, name) == 0) {
+            memset(string, 0, length);
+            strncpy(string, (char*)buffer + header->data_table_start + entries[i].data_offset, length - 1);
+            return 0;
+        }
+    }
+    return -2;
+}
+
+static void fpkg_hmac(const uint8_t* data, unsigned int len, uint8_t hmac[16]) {
+    SHA1_CTX ctx;
+    uint8_t sha1[20];
+    uint8_t buf[64];
+
+    sha1_init(&ctx);
+    sha1_update(&ctx, data, len);
+    sha1_final(&ctx, sha1);
+
+    memset(buf, 0, 64);
+    memcpy(&buf[0], &sha1[4], 8);
+    memcpy(&buf[8], &sha1[4], 8);
+    memcpy(&buf[16], &sha1[12], 4);
+    buf[20] = sha1[16];
+    buf[21] = sha1[1];
+    buf[22] = sha1[2];
+    buf[23] = sha1[3];
+    memcpy(&buf[24], &buf[16], 8);
+
+    sha1_init(&ctx);
+    sha1_update(&ctx, buf, 64);
+    sha1_final(&ctx, sha1);
+    memcpy(hmac, sha1, 16);
+}
+
+static int makeHead(const char *path) {
+    char tmp_path[1088];
+    uint8_t hmac[16];
+    uint32_t off;
+    uint32_t len;
+    uint32_t out;
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s/sce_sys/param.sfo", path);
+    SceUID fd = sceIoOpen(tmp_path, SCE_O_RDONLY, 0);
+    if (fd < 0) return fd;
+
+    int size = sceIoLseek(fd, 0, SCE_SEEK_END);
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    void* sfo_buffer = malloc(size);
+    if (!sfo_buffer || sceIoRead(fd, sfo_buffer, size) < 0) {
+        free(sfo_buffer);
+        sceIoClose(fd);
+        return -1;
+    }
+    sceIoClose(fd);
+
+    char titleid[12];
+    memset(titleid, 0, sizeof(titleid));
+    getSfoString(sfo_buffer, "TITLE_ID", titleid, sizeof(titleid));
+
+    char contentid[48];
+    memset(contentid, 0, sizeof(contentid));
+    getSfoString(sfo_buffer, "CONTENT_ID", contentid, sizeof(contentid));
+
+    free(sfo_buffer);
+
+    uint8_t* head_bin = malloc(tpl_head_bin_len);
+    if (!head_bin) return -2;
+    memcpy(head_bin, tpl_head_bin, tpl_head_bin_len);
+
+    char full_title_id[48];
+    snprintf(full_title_id, sizeof(full_title_id), "EP9000-%s_00-0000000000000000", titleid);
+    strncpy((char*)&head_bin[0x30], strlen(contentid) > 0 ? contentid : full_title_id, 48);
+
+    len = ntohl(*(uint32_t*)&head_bin[0xD0]);
+    fpkg_hmac(&head_bin[0], len, hmac);
+    memcpy(&head_bin[len], hmac, 16);
+
+    off = ntohl(*(uint32_t*)&head_bin[0x8]);
+    len = ntohl(*(uint32_t*)&head_bin[0x10]);
+    out = ntohl(*(uint32_t*)&head_bin[0xD4]);
+    fpkg_hmac(&head_bin[off], len - 64, hmac);
+    memcpy(&head_bin[out], hmac, 16);
+
+    len = ntohl(*(uint32_t*)&head_bin[0xE8]);
+    fpkg_hmac(&head_bin[0], len, hmac);
+    memcpy(&head_bin[len], hmac, 16);
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s/sce_sys/package", path);
+    sceIoMkdir(tmp_path, 0777);
+
+    snprintf(tmp_path, sizeof(tmp_path), "%s/sce_sys/package/head.bin", path);
+    fd = sceIoOpen(tmp_path, SCE_O_WRONLY | SCE_O_TRUNC | SCE_O_CREAT, 0777);
+    if (fd < 0) {
+        free(head_bin);
+        return fd;
+    }
+    int res = sceIoWrite(fd, head_bin, tpl_head_bin_len);
+    sceIoClose(fd);
+
+    free(head_bin);
+    return res;
+}
+
+static int promoteApp(const char *path) {
+    int res = makeHead(path);
+    if (res < 0) return res;
+
+    res = loadScePaf();
+    if (res < 0) return res;
+
+    res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    if (res < 0) { unloadScePaf(); return res; }
+
+    res = scePromoterUtilityInit();
+    if (res < 0) {
+        sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+        unloadScePaf();
+        return res;
+    }
+
+    res = scePromoterUtilityPromotePkgWithRif(path, 1);
+
+    scePromoterUtilityExit();
+    sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    unloadScePaf();
+    return res;
+}
+
+void vpk_cleanup_temporary_files(void) {
+    SceUID dfd;
+    SceIoDirent dir;
+
+    remove_dir_recursive(TEMP_INSTALL_DIR);
+    dfd = sceIoDopen("ux0:ptmp");
+    if (dfd < 0) return;
+
+    memset(&dir, 0, sizeof(dir));
+    while (sceIoDread(dfd, &dir) > 0) {
+        if (SCE_S_ISDIR(dir.d_stat.st_mode)) continue;
+        if (strncmp(dir.d_name, "vpk_download_", 13) == 0) {
+            char path[512];
+            snprintf(path, sizeof(path), "ux0:ptmp/%s", dir.d_name);
+            sceIoRemove(path);
+        }
+    }
+    sceIoDclose(dfd);
+}
+
+static int find_install_dir(const char* base_dir, char* real_install_dir, size_t max_len) {
+    char test_sfo[512];
+    snprintf(test_sfo, sizeof(test_sfo), "%s/sce_sys/param.sfo", base_dir);
+    SceUID fd = sceIoOpen(test_sfo, SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+        sceIoClose(fd);
+        strncpy(real_install_dir, base_dir, max_len - 1);
+        real_install_dir[max_len - 1] = '\0';
+        return 0;
+    }
+
+    SceUID dfd = sceIoDopen(base_dir);
+    if (dfd >= 0) {
+        SceIoDirent dir;
+        memset(&dir, 0, sizeof(dir));
+        while (sceIoDread(dfd, &dir) > 0) {
+            if (strcmp(dir.d_name, ".") == 0 || strcmp(dir.d_name, "..") == 0) continue;
+            if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
+                snprintf(test_sfo, sizeof(test_sfo), "%s/%s/sce_sys/param.sfo", base_dir, dir.d_name);
+                SceUID sub_fd = sceIoOpen(test_sfo, SCE_O_RDONLY, 0);
+                if (sub_fd >= 0) {
+                    sceIoClose(sub_fd);
+                    snprintf(real_install_dir, max_len, "%s/%s", base_dir, dir.d_name);
+                    sceIoDclose(dfd);
+                    return 0;
+                }
+            }
+        }
+        sceIoDclose(dfd);
+    }
+
+    strncpy(real_install_dir, base_dir, max_len - 1);
+    real_install_dir[max_len - 1] = '\0';
+    return -1;
+}
+
+typedef struct {
+    InstallProgressCallback cb;
+    int n;
+} ExtractCtx;
+
+static int extract_progress(const char *filename, void *arg) {
+    ExtractCtx *c = arg;
+    (void)filename;
+    if (c && c->cb && (++c->n % 16) == 0) c->cb(15, "Extracting package...");
+    return 0;
+}
+
+int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
+    ExtractCtx ec;
+    if (callback) callback(5, "Cleaning temp...");
+    sceAppMgrDestroyOtherApp();
+    remove_dir_recursive(TEMP_INSTALL_DIR);
+    sceIoMkdir("ux0:ptmp", 0777);
+    sceIoMkdir(TEMP_INSTALL_DIR, 0777);
+
+    if (callback) callback(10, "Step1: Extracting VPK...");
+    ec.cb = callback;
+    ec.n = 0;
+    int extract_res = zip_extract(vpk_path, TEMP_INSTALL_DIR, extract_progress, &ec);
+    if (extract_res < 0) {
+        char err[160];
+        const char *why = "unknown error";
+        if (extract_res == -2) why = "not a ZIP archive";
+        else if (extract_res == -3) why = "read error";
+        else if (extract_res == -4 || extract_res == -5) why = "write error in ux0:ptmp";
+        else if (extract_res == -6) why = "unsafe file path in archive";
+        else if (extract_res == -7) why = "path too long";
+        snprintf(err, sizeof(err), "Step1 FAIL: %s (%d)", why, extract_res);
+        if (callback) callback(-1, err);
+        remove_dir_recursive(TEMP_INSTALL_DIR);
+        return -1;
+    }
+
+    char install_path[512];
+    if (find_install_dir(TEMP_INSTALL_DIR, install_path, sizeof(install_path)) < 0) {
+        char err[128];
+        snprintf(err, sizeof(err), "Step2 FAIL: param.sfo not found in extracted files!");
+        if (callback) callback(-1, err);
+        remove_dir_recursive(TEMP_INSTALL_DIR);
+        return -2;
+    }
+
+    char sfo_path[512];
+    char title_id[16] = "";
+    snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", install_path);
+
+    SceUID sfo_fd = sceIoOpen(sfo_path, SCE_O_RDONLY, 0);
+    if (sfo_fd >= 0) {
+        int sz = sceIoLseek(sfo_fd, 0, SCE_SEEK_END);
+        sceIoLseek(sfo_fd, 0, SCE_SEEK_SET);
+        void* sbuf = malloc(sz);
+        if (sbuf) {
+            sceIoRead(sfo_fd, sbuf, sz);
+            getSfoString(sbuf, "TITLE_ID", title_id, sizeof(title_id));
+            free(sbuf);
+        }
+        sceIoClose(sfo_fd);
+    }
+
+    if (title_id[0] != '\0') {
+        if (callback) callback(40, "Preparing install/update...");
+    }
+
+    if (callback) callback(60, "Promoting package...");
+    int res = promoteApp(install_path);
+
+    remove_dir_recursive(TEMP_INSTALL_DIR);
+
+    if (res < 0) {
+        char err[128];
+        snprintf(err, sizeof(err), "Step5 FAIL: 0x%08X", (unsigned)res);
+        if (callback) callback(-1, err);
+        return res;
+    }
+
+    if (callback) callback(100, "Installation complete!");
+    return 0;
+}
+
+int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
+{
+    zip_t *z;
+    zip_stat_t sb;
+    zip_file_t *zf;
+    uint8_t *sfo;
+    int err = 0;
+    zip_int64_t idx;
+    if (!vpk_path || !title_id || title_id_cap < 2) return -1;
+    title_id[0] = 0;
+    z = zip_open(vpk_path, 0, &err);
+    if (!z) return -2;
+    idx = zip_name_locate(z, "sce_sys/param.sfo", 0);
+    if (idx < 0) {
+        zip_int64_t count = zip_get_num_entries(z, 0);
+        zip_int64_t i;
+        for (i = 0; i < count; i++) {
+            zip_stat_t esb;
+            const char *tail = "/sce_sys/param.sfo";
+            size_t nl;
+            if (zip_stat_index(z, i, 0, &esb) != 0 || !esb.name) continue;
+            nl = strlen(esb.name);
+            if (nl > strlen(tail) && strcmp(esb.name + nl - strlen(tail), tail) == 0) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) {
+        zip_close(z);
+        return -3;
+    }
+    if (zip_stat_index(z, idx, 0, &sb) != 0 || sb.size > 0x100000) {
+        zip_close(z);
+        return -4;
+    }
+    zf = zip_fopen_index(z, idx, 0);
+    sfo = malloc((size_t)sb.size + 1);
+    if (!zf || !sfo || zip_fread(zf, sfo, (zip_uint64_t)sb.size) != (zip_int64_t)sb.size) {
+        free(sfo);
+        if (zf) zip_fclose(zf);
+        zip_close(z);
+        return -5;
+    }
+    sfo[sb.size] = 0;
+    zip_fclose(zf);
+    zip_close(z);
+    if (getSfoString(sfo, "TITLE_ID", title_id, (int)title_id_cap) != 0) {
+        free(sfo);
+        return -6;
+    }
+    free(sfo);
+    return 0;
+}
+
+int vpk_launch_title(const char *title_id)
+{
+    char uri[128];
+    int rc = -1;
+    int i;
+    if (!title_id || !title_id[0]) return -1;
+    snprintf(uri, sizeof(uri), "psgm:play?titleid=%s", title_id);
+    for (i = 0; i < 40; i++) {
+        rc = sceAppMgrLaunchAppByUri(0xFFFFF, uri);
+        if (rc == 0) break;
+        sceKernelDelayThread(10000);
+    }
+    return rc;
+}
