@@ -57,3 +57,7 @@ The output is `BrewStoreVita.vpk` in the project root.
 - **Poppins** font by Indian Type Foundry — SIL Open Font License 1.1.
 - Built with [VitaSDK](https://vitasdk.org), vita2d, libcurl, libzip,
   libpng, libjpeg and freetype.
+- Special thanks to the whole PlayStation Vita homebrew scene:
+  **xerpi**, **TheFlow**, **Yasen718**, **xyz**, **GrapheneCt**,
+  **Rinnegatamante**, **Sonicadvance1**, **TheHero** and all the developers
+  whose tools, plugins and knowledge made homebrew on Vita possible.
