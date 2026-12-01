@@ -171,7 +171,7 @@ int bs_queue_load(const char *path, BsQueueItem *items, int max,
                 copy_str(it->det.dl_url, sizeof(it->det.dl_url), fields[7]);
                 it->last_rc = (nf >= 9) ? atoi(fields[8]) : 0;
                 if (nf >= 10) copy_str(it->det.format, sizeof(it->det.format), fields[9]);
-                if (it->slug[0] && it->det.dl_url[0]) n++;
+                if (it->slug[0]) n++;
                 else bad++;
             } else if (nf < 8) {
                 bad++;

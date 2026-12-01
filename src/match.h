@@ -21,8 +21,10 @@ const char *bs_tier1_slug(const BsPin *pins, int n_pins,
 
 #define BS_INDEX_MAX 2048
 
-int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix);
-int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out);
+int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix,
+                  int complete);
+int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out,
+                  int *complete_out);
 int bs_index_find(const BsRow *rows, int n, const char *slug);
 
 enum {

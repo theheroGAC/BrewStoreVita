@@ -58,13 +58,17 @@ typedef struct {
     unsigned char *raw;
     size_t raw_len;
     vita2d_texture *tex;
+    unsigned int last_used;
 } IconSlot;
 
 static IconSlot g_slots[ICON_SLOTS];
+static vita2d_texture *g_pending_free[ICON_SLOTS];
+static int g_pending_n;
 static SceUID g_lock = -1;
 static SceUID g_thread = -1;
 static volatile int g_run;
 static int g_started;
+static unsigned int g_tick = 1;
 
 #define ICON_CACHE_DIR BS_DATA_DIR "/icons"
 
@@ -110,6 +114,34 @@ static int icon_find(const char *url)
         if (g_slots[i].url[0] && strcmp(g_slots[i].url, url) == 0)
             return i;
     return -1;
+}
+
+static int icon_claim(const char *url)
+{
+    int i;
+    int victim = -1;
+    unsigned int oldest = 0xFFFFFFFFu;
+    (void)url;
+    for (i = 0; i < ICON_SLOTS; i++)
+        if (g_slots[i].url[0] == 0) return i;
+    for (i = 0; i < ICON_SLOTS; i++) {
+        if (g_slots[i].state != 4 && g_slots[i].state != -1) continue;
+        if (g_slots[i].last_used + 3 > g_tick) continue;
+        if (g_slots[i].last_used < oldest) {
+            oldest = g_slots[i].last_used;
+            victim = i;
+        }
+    }
+    if (victim < 0) return -1;
+    if (g_slots[victim].tex) {
+        if (g_pending_n < ICON_SLOTS)
+            g_pending_free[g_pending_n++] = g_slots[victim].tex;
+        else
+            vita2d_free_texture(g_slots[victim].tex);
+    }
+    free(g_slots[victim].raw);
+    memset(&g_slots[victim], 0, sizeof(g_slots[victim]));
+    return victim;
 }
 
 static int icon_thread(SceSize args, void *argp)
@@ -184,6 +216,9 @@ void icons_shutdown(void)
     sceKernelWaitThreadEnd(g_thread, NULL, NULL);
     sceKernelDeleteThread(g_thread);
     sceKernelDeleteMutex(g_lock);
+    for (i = 0; i < g_pending_n; i++)
+        if (g_pending_free[i]) vita2d_free_texture(g_pending_free[i]);
+    g_pending_n = 0;
     for (i = 0; i < ICON_SLOTS; i++) {
         if (g_slots[i].tex) vita2d_free_texture(g_slots[i].tex);
         free(g_slots[i].raw);
@@ -198,6 +233,11 @@ void icons_tick(void)
 {
     int i;
     if (!g_started) return;
+    g_tick++;
+    if (g_tick == 0) g_tick = 1;
+    for (i = 0; i < g_pending_n; i++)
+        if (g_pending_free[i]) vita2d_free_texture(g_pending_free[i]);
+    g_pending_n = 0;
     for (i = 0; i < ICON_SLOTS; i++) {
         if (g_slots[i].state == 3) {
             vita2d_texture *tex;
@@ -222,23 +262,21 @@ int icon_ready(const char *url)
 vita2d_texture *icon_get(const char *url)
 {
     int idx;
-    int i;
     if (!g_started || !url || !url[0]) return NULL;
+    sceKernelLockMutex(g_lock, 1, NULL);
     idx = icon_find(url);
     if (idx >= 0) {
+        g_slots[idx].last_used = g_tick;
+        sceKernelUnlockMutex(g_lock, 1);
         if (g_slots[idx].state == 4) return g_slots[idx].tex;
         return NULL;
     }
-    for (i = 0; i < ICON_SLOTS; i++) {
-        if (g_slots[i].url[0] == 0) {
-            sceKernelLockMutex(g_lock, 1, NULL);
-            if (g_slots[i].url[0] == 0) {
-                snprintf(g_slots[i].url, sizeof(g_slots[i].url), "%s", url);
-                g_slots[i].state = 1;
-            }
-            sceKernelUnlockMutex(g_lock, 1);
-            break;
-        }
+    idx = icon_claim(url);
+    if (idx >= 0) {
+        snprintf(g_slots[idx].url, sizeof(g_slots[idx].url), "%s", url);
+        g_slots[idx].state = 1;
+        g_slots[idx].last_used = g_tick;
     }
+    sceKernelUnlockMutex(g_lock, 1);
     return NULL;
 }

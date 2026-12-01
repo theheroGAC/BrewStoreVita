@@ -2,6 +2,7 @@
 #include "vpk_zip.h"
 #include "head_bin.h"
 #include "sha1.h"
+#include "scan.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,19 +81,50 @@ static void remove_dir_recursive(const char* path) {
     sceIoRmdir(path);
 }
 
-static int getSfoString(void* buffer, const char* name, char* string, int length) {
-    SfoHeader* header = (SfoHeader*)buffer;
-    SfoEntry* entries = (SfoEntry*)((uint8_t*)buffer + sizeof(SfoHeader));
+static int getSfoString(const void* buffer, size_t buf_len, const char* name,
+                        char* string, int length) {
+    const SfoHeader* header = (const SfoHeader*)buffer;
+    const SfoEntry* entries;
+    uint32_t i, nent, kbase, dbase;
 
+    if (!buffer || buf_len < sizeof(SfoHeader) + sizeof(SfoEntry) || length < 2)
+        return -1;
     if (header->magic != 0x46535000)
         return -1;
 
-    for (uint32_t i = 0; i < header->num_entries; i++) {
-        if (strcmp((char*)buffer + header->key_table_start + entries[i].key_offset, name) == 0) {
-            memset(string, 0, length);
-            strncpy(string, (char*)buffer + header->data_table_start + entries[i].data_offset, length - 1);
-            return 0;
-        }
+    nent = header->num_entries;
+    kbase = header->key_table_start;
+    dbase = header->data_table_start;
+    if (nent == 0 || nent > 0x10000)
+        return -1;
+    if ((uint64_t)sizeof(SfoHeader) + (uint64_t)nent * sizeof(SfoEntry) > buf_len)
+        return -1;
+    if ((uint64_t)kbase >= buf_len || (uint64_t)dbase >= buf_len)
+        return -1;
+
+    entries = (const SfoEntry*)((const uint8_t*)buffer + sizeof(SfoHeader));
+    for (i = 0; i < nent; i++) {
+        uint32_t koff = entries[i].key_offset;
+        uint32_t doff = entries[i].data_offset;
+        const char* key;
+        const char* val;
+        size_t rem, klen, vlen, cplen;
+        if ((uint64_t)kbase + koff >= buf_len) continue;
+        key = (const char*)buffer + kbase + koff;
+        rem = buf_len - ((size_t)kbase + koff);
+        klen = strnlen(key, rem);
+        if (klen >= rem) continue;
+        if (strcmp(key, name) != 0) continue;
+        if ((uint64_t)dbase + doff >= buf_len) return -2;
+        val = (const char*)buffer + dbase + doff;
+        rem = buf_len - ((size_t)dbase + doff);
+        vlen = strnlen(val, rem);
+        if (vlen >= rem) vlen = rem - 1;
+        cplen = vlen < (size_t)(length - 1) ? vlen : (size_t)(length - 1);
+        memset(string, 0, length);
+        memcpy(string, val, cplen);
+        string[cplen] = 0;
+        return 0;
     }
     return -2;
 }
@@ -133,10 +165,14 @@ static int makeHead(const char *path) {
     SceUID fd = sceIoOpen(tmp_path, SCE_O_RDONLY, 0);
     if (fd < 0) return fd;
 
-    int size = sceIoLseek(fd, 0, SCE_SEEK_END);
+    SceOff fsize = sceIoLseek(fd, 0, SCE_SEEK_END);
     sceIoLseek(fd, 0, SCE_SEEK_SET);
-    void* sfo_buffer = malloc(size);
-    if (!sfo_buffer || sceIoRead(fd, sfo_buffer, size) < 0) {
+    if (fsize <= 0 || fsize > 0x100000) {
+        sceIoClose(fd);
+        return -1;
+    }
+    void* sfo_buffer = malloc((size_t)fsize);
+    if (!sfo_buffer || sceIoRead(fd, sfo_buffer, (SceSize)fsize) != (SceSize)fsize) {
         free(sfo_buffer);
         sceIoClose(fd);
         return -1;
@@ -145,11 +181,11 @@ static int makeHead(const char *path) {
 
     char titleid[12];
     memset(titleid, 0, sizeof(titleid));
-    getSfoString(sfo_buffer, "TITLE_ID", titleid, sizeof(titleid));
+    getSfoString(sfo_buffer, (size_t)fsize, "TITLE_ID", titleid, sizeof(titleid));
 
     char contentid[48];
     memset(contentid, 0, sizeof(contentid));
-    getSfoString(sfo_buffer, "CONTENT_ID", contentid, sizeof(contentid));
+    getSfoString(sfo_buffer, (size_t)fsize, "CONTENT_ID", contentid, sizeof(contentid));
 
     free(sfo_buffer);
 
@@ -301,7 +337,7 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
         const char *why = "unknown error";
         if (extract_res == -2) why = "not a ZIP archive";
         else if (extract_res == -3) why = "read error";
-        else if (extract_res == -4 || extract_res == -5) why = "write error in ux0:ptmp";
+        else if (extract_res == -4 || extract_res == -5 || extract_res == -8) why = "write error in ux0:ptmp";
         else if (extract_res == -6) why = "unsafe file path in archive";
         else if (extract_res == -7) why = "path too long";
         snprintf(err, sizeof(err), "Step1 FAIL: %s (%d)", why, extract_res);
@@ -319,18 +355,19 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
         return -2;
     }
 
-    char sfo_path[512];
+    char sfo_path[600];
     char title_id[16] = "";
     snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", install_path);
 
     SceUID sfo_fd = sceIoOpen(sfo_path, SCE_O_RDONLY, 0);
     if (sfo_fd >= 0) {
-        int sz = sceIoLseek(sfo_fd, 0, SCE_SEEK_END);
+        SceOff sz = sceIoLseek(sfo_fd, 0, SCE_SEEK_END);
         sceIoLseek(sfo_fd, 0, SCE_SEEK_SET);
-        void* sbuf = malloc(sz);
-        if (sbuf) {
-            sceIoRead(sfo_fd, sbuf, sz);
-            getSfoString(sbuf, "TITLE_ID", title_id, sizeof(title_id));
+        if (sz > 0 && sz <= 0x100000) {
+            void* sbuf = malloc((size_t)sz);
+            if (sbuf && sceIoRead(sfo_fd, sbuf, (SceSize)sz) == (SceSize)sz) {
+                getSfoString(sbuf, (size_t)sz, "TITLE_ID", title_id, sizeof(title_id));
+            }
             free(sbuf);
         }
         sceIoClose(sfo_fd);
@@ -403,7 +440,7 @@ int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
     sfo[sb.size] = 0;
     zip_fclose(zf);
     zip_close(z);
-    if (getSfoString(sfo, "TITLE_ID", title_id, (int)title_id_cap) != 0) {
+    if (getSfoString(sfo, (size_t)sb.size, "TITLE_ID", title_id, (int)title_id_cap) != 0) {
         free(sfo);
         return -6;
     }
@@ -411,19 +448,35 @@ int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
     return 0;
 }
 
+static int valid_title_id(const char *title_id)
+{
+    const char *p;
+    size_t n;
+    if (!title_id) return 0;
+    n = strlen(title_id);
+    if (n == 0 || n > 15) return 0;
+    for (p = title_id; *p; p++) {
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || *p == '_'))
+            return 0;
+    }
+    return 1;
+}
+
 int vpk_uninstall(const char *title_id)
 {
     char path[128];
-    const char *p;
-    size_t n;
-    if (!title_id) return -1;
-    n = strlen(title_id);
-    if (n == 0 || n > 15) return -1;
-    for (p = title_id; *p; p++) {
-        if (!((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'Z') || *p == '_'))
-            return -1;
-    }
+    if (!valid_title_id(title_id)) return -1;
     snprintf(path, sizeof(path), "ux0:app/%s", title_id);
+    remove_dir_recursive(path);
+    return 0;
+}
+
+int vpk_remove_data(const char *title_id)
+{
+    char path[128];
+    if (!valid_title_id(title_id)) return -1;
+    snprintf(path, sizeof(path), "ux0:data/%s", title_id);
+    if (!bs_dir_exists(path)) return 1;
     remove_dir_recursive(path);
     return 0;
 }

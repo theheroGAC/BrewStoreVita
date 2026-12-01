@@ -1,7 +1,7 @@
 #ifndef BS_VERSION_H
 #define BS_VERSION_H
 
-#define BS_VERSION "1.01"
+#define BS_VERSION "1.02"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_VITA_PORT "PS Vita"
@@ -23,7 +23,10 @@
 #define BS_PINS_PATH BS_DATA_DIR "/pins.txt"
 #define BS_INDEX_PATH BS_DATA_DIR "/index.txt"
 #define BS_SETTINGS_PATH BS_DATA_DIR "/settings.txt"
+#define BS_BACKUP_PATH BS_DATA_DIR "/backup.txt"
+#define BS_HIST_PATH BS_DATA_DIR "/history.txt"
 #define BS_VISIT_PATH BS_DATA_DIR "/last_visit.txt"
 #define BS_SHOTS_DIR BS_DATA_DIR "/shots"
+#define BS_CACHE_DIR BS_DATA_DIR "/cache"
 
 #endif

@@ -18,9 +18,20 @@ typedef struct {
     char downloads[32];
     char icon[192];
     char format[32];
+    int cat;
+    unsigned int cats;
 } BsRow;
 
 #define BS_MAX_SHOTS 8
+#define BS_MAX_FILES 8
+
+typedef struct {
+    char name[192];
+    char dl_url[640];
+    char sha256[65];
+    char size_text[24];
+    long long size_bytes;
+} BsFile;
 
 typedef struct {
     char name[160];
@@ -36,9 +47,13 @@ typedef struct {
     char size_text[24];
     long long size_bytes;
     char desc[BS_DESC_CAP];
+    char release_notes[4096];
+    char release_version[32];
     char icon[192];
     char format[32];
     char install_as[32];
+    BsFile files[BS_MAX_FILES];
+    int file_count;
 } BsDetail;
 
 int bs_parse_list(const char *html, BsRow *rows, int max_rows);
@@ -57,6 +72,7 @@ void bs_format_size(long long bytes, char *out, size_t cap);
 void bs_sanitize_filename(const char *in, char *out, size_t cap);
 void bs_to_display(const char *in, char *out, size_t cap);
 void bs_name_norm(const char *in, char *out, size_t cap);
+void bs_date_display(const char *in, char *out, size_t cap);
 int bs_date_key(const char *date, int *yyyymmdd);
 void bs_eta_text(long long done, long long total, double rate,
                  char *out, size_t cap);

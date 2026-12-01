@@ -1,0 +1,14 @@
+#ifndef BS_UPDATE_H
+#define BS_UPDATE_H
+
+#include <stddef.h>
+#include "vpk_installer.h"
+#include "net.h"
+
+int bs_update_configured(void);
+int bs_update_check(char *latest, size_t cap);
+int bs_update_install(const char *version, InstallProgressCallback cb,
+                      BsProgressFn progress, void *progress_ctx,
+                      char *err, size_t errcap);
+
+#endif

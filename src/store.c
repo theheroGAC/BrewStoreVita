@@ -250,7 +250,7 @@ long long bs_parse_human_size(const char *text)
 void bs_format_size(long long bytes, char *out, size_t cap)
 {
     if (!out || cap == 0) return;
-    if (bytes < 0) { copy_cstr(out, cap, "dimensione ignota"); return; }
+    if (bytes < 0) { copy_cstr(out, cap, "unknown size"); return; }
     if (bytes < 1000) snprintf(out, cap, "%lld B", bytes);
     else if (bytes < 1000LL * 1000)
         snprintf(out, cap, "%.1f KB", (double)bytes / 1000.0);
@@ -562,40 +562,38 @@ static int file_ext_is(const char *name, const char *ext)
     return n > e && strcasecmp(name + n - e, ext) == 0;
 }
 
-static void detail_file_from_row(const char *row, const char *row_end,
-                                 BsDetail *out)
+static void detail_row_to_file(const char *row, const char *row_end, BsFile *f)
 {
     const char *h = find_in(row, row_end, "title=\"SHA-256 ");
     const char *td = find_in(row, row_end, "<td>");
     const char *fs, *stop, *c, *s, *e, *a, *href, *href_end;
-    char raw[sizeof(out->filename)];
+    char raw[sizeof(f->name)];
 
+    memset(f, 0, sizeof(*f));
+    f->size_bytes = -1;
     if (!td) return;
     fs = td + 4;
     stop = find_in(fs, h ? h : row_end, "<");
     if (!stop) stop = h ? h : row_end;
     copy_span(raw, sizeof(raw), fs, stop);
-    bs_html_unescape(raw, out->filename, sizeof(out->filename));
-    trim(out->filename);
+    bs_html_unescape(raw, f->name, sizeof(f->name));
+    trim(f->name);
 
-    out->sha256[0] = 0;
     if (h) {
         const char *hex = h + strlen("title=\"SHA-256 ");
         if (hex + 64 <= row_end)
-            copy_span(out->sha256, sizeof(out->sha256), hex, hex + 64);
+            copy_span(f->sha256, sizeof(f->sha256), hex, hex + 64);
     }
 
-    out->size_text[0] = 0;
-    out->size_bytes = -1;
     c = h ? find_in(h, row_end, "</td>") : NULL;
     if (c) {
         s = find_in(c, row_end, "<td>");
         if (s) {
             e = find_in(s + 4, row_end, "</td>");
             if (e) {
-                copy_span(out->size_text, sizeof(out->size_text), s + 4, e);
-                trim(out->size_text);
-                out->size_bytes = bs_parse_human_size(out->size_text);
+                copy_span(f->size_text, sizeof(f->size_text), s + 4, e);
+                trim(f->size_text);
+                f->size_bytes = bs_parse_human_size(f->size_text);
             }
         }
     }
@@ -614,19 +612,43 @@ static void detail_file_from_row(const char *row, const char *row_end,
             q = href_end;
         }
     }
+    if (!href) {
+        const char *q = row;
+        for (;;) {
+            q = find_in(q, row_end, "href=\"");
+            if (!q) break;
+            q += 6;
+            href_end = find_in(q, row_end, "\"");
+            if (!href_end) break;
+            if (*q != '#') { href = q; break; }
+            q = href_end;
+        }
+    }
     if (href) {
         char u[512];
         href_end = find_in(href, row_end, "\"");
         if (href_end) {
             copy_span(u, sizeof(u), href, href_end);
             if (u[0] == 'h' && strncmp(u, "http", 4) == 0)
-                copy_cstr(out->dl_url, sizeof(out->dl_url), u);
+                copy_cstr(f->dl_url, sizeof(f->dl_url), u);
             else if (u[0] == '/')
-                snprintf(out->dl_url, sizeof(out->dl_url), BS_STORE_HOST "%s", u);
+                snprintf(f->dl_url, sizeof(f->dl_url), BS_STORE_HOST "%s", u);
             else
-                snprintf(out->dl_url, sizeof(out->dl_url), BS_STORE_HOST "/%s", u);
+                snprintf(f->dl_url, sizeof(f->dl_url), BS_STORE_HOST "/%s", u);
         }
     }
+}
+
+static void detail_file_from_row(const char *row, const char *row_end,
+                                 BsDetail *out)
+{
+    BsFile f;
+    detail_row_to_file(row, row_end, &f);
+    copy_cstr(out->filename, sizeof(out->filename), f.name);
+    copy_cstr(out->sha256, sizeof(out->sha256), f.sha256);
+    copy_cstr(out->size_text, sizeof(out->size_text), f.size_text);
+    out->size_bytes = f.size_bytes;
+    copy_cstr(out->dl_url, sizeof(out->dl_url), f.dl_url);
 }
 
 static void detail_select_file(const char *html, const char *end, BsDetail *out)
@@ -644,11 +666,11 @@ static void detail_select_file(const char *html, const char *end, BsDetail *out)
         if (!te) break;
         h = find_in(p, te, "title=\"SHA-256 ");
         td = find_in(p, te, "<td>");
-        if (h && td) {
+        if (td) {
             if (!first) { first = p; first_end = te; }
             fs = td + 4;
-            stop = find_in(fs, h, "<");
-            if (!stop) stop = h;
+            stop = find_in(fs, h ? h : te, "<");
+            if (!stop) stop = h ? h : te;
             copy_span(name, sizeof(name), fs, stop);
             bs_html_unescape(name, name, sizeof(name));
             trim(name);
@@ -681,6 +703,10 @@ static void detail_select_file(const char *html, const char *end, BsDetail *out)
                 }
             }
             if (!vpk && file_ext_is(name, ".vpk")) { vpk = p; vpk_end = te; }
+            if (href && out->file_count < BS_MAX_FILES) {
+                detail_row_to_file(p, te, &out->files[out->file_count]);
+                if (out->files[out->file_count].dl_url[0]) out->file_count++;
+            }
         }
         p = te + 5;
     }
@@ -823,6 +849,42 @@ int bs_parse_detail(const char *html, BsDetail *out)
     }
 
     {
+        const char *rn = find_in(html, end, "Release notes");
+        if (rn) {
+            const char *h3 = find_in(rn, end, "<h3");
+            if (h3) {
+                const char *hs = strchr(h3, '>');
+                const char *he = hs ? find_in(hs + 1, end, "</h3>") : NULL;
+                if (hs && he) {
+                    char raw[256];
+                    copy_span(raw, sizeof(raw), hs + 1, he);
+                    bs_html_unescape(raw, raw, sizeof(raw));
+                    trim(raw);
+                    for (char *q = raw; *q; q++)
+                        if (*q == ' ' || *q == '\t') { *q = 0; break; }
+                    copy_cstr(out->release_version, sizeof(out->release_version), raw);
+                }
+            }
+            {
+                const char *box = find_in(rn, end, "class=\"notes-text\"");
+                const char *s = box ? strchr(box, '>') : NULL;
+                const char *e = s ? find_in(s + 1, end, "</div>") : NULL;
+                if (s && e && e > s + 1) {
+                    size_t n = (size_t)(e - (s + 1));
+                    char *region = (char *)malloc(n + 1);
+                    if (region) {
+                        memcpy(region, s + 1, n);
+                        region[n] = 0;
+                        bs_html_to_text(region, out->release_notes,
+                                        sizeof(out->release_notes));
+                        free(region);
+                    }
+                }
+            }
+        }
+    }
+
+    {
         const char *tg = find_in(html, end, "<span class=\"tag\">");
         if (tg) {
             const char *s = tg + strlen("<span class=\"tag\">");
@@ -864,6 +926,26 @@ void bs_name_norm(const char *in, char *out, size_t cap)
         }
     }
     out[o] = 0;
+}
+
+void bs_date_display(const char *in, char *out, size_t cap)
+{
+    static const char *const months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    int key = 0, y, m, d;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in || !in[0]) return;
+    if (!bs_date_key(in, &key)) {
+        copy_cstr(out, cap, in);
+        return;
+    }
+    y = key / 10000;
+    m = (key / 100) % 100;
+    d = key % 100;
+    snprintf(out, cap, "%s %d, %d", months[m - 1], d, y);
 }
 
 int bs_date_key(const char *date, int *yyyymmdd)

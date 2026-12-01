@@ -103,7 +103,7 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
             int ax, ay, bw, bh;
             FT_UInt gi;
 
-            keys[i] = key | 1ULL;
+            keys[i] = key;
             gi = FT_Get_Char_Index(face, cp);
             if (!gi) gi = FT_Get_Char_Index(face, '?');
             if (!gi) { cache[i].valid = -1; return &cache[i]; }
@@ -125,8 +125,18 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
             cache[i].valid = 0;
             if (bw <= 0 || bh <= 0) return &cache[i];
             if (atlas_alloc(bw, bh, &ax, &ay) != 0) {
-                cache[i].valid = -1;
-                return &cache[i];
+                atlas_reset_pen();
+                memset(g_atlas_px, 0, (size_t)ATLAS_SIZE * ATLAS_SIZE * 4);
+                memset(keys, 0, GLYPH_CACHE * sizeof(*keys));
+                memset(cache, 0, GLYPH_CACHE * sizeof(*cache));
+                keys[i] = key;
+                cache[i].xoff = gs->bitmap_left;
+                cache[i].yoff = gs->bitmap_top;
+                cache[i].advance = (float)gs->advance.x / 64.0f;
+                if (atlas_alloc(bw, bh, &ax, &ay) != 0) {
+                    cache[i].valid = -1;
+                    return &cache[i];
+                }
             }
             {
                 int r, c;
@@ -148,7 +158,7 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
             cache[i].valid = 1;
             return &cache[i];
         }
-        if (keys[i] == (key | 1ULL)) return &cache[i];
+        if (keys[i] == key) return &cache[i];
     }
     return NULL;
 }

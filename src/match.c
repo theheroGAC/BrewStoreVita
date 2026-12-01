@@ -139,7 +139,8 @@ int bs_pins_save(const char *path, const BsPin *pins, int n)
     return rc;
 }
 
-int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix)
+int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix,
+                  int complete)
 {
     char tmp[1024];
     FILE *f;
@@ -149,7 +150,8 @@ int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix)
         return -1;
     f = fopen(tmp, "wb");
     if (!f) return -1;
-    if (fprintf(f, "# brewstore-vita-index v2 %ld %d\n", now_unix, n) < 0)
+    if (fprintf(f, "# brewstore-vita-index v5 %ld %d %d\n", now_unix, n,
+                complete ? 1 : 0) < 0)
         goto fail;
     for (i = 0; i < n; i++) {
         char slug[96], name[160], ver[32], author[128], cat[64], date[40], dl[32], icon[192], fmt[32];
@@ -165,8 +167,9 @@ int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix)
         field_clean(slug); field_clean(name); field_clean(ver);
         field_clean(author); field_clean(cat); field_clean(date);
         field_clean(dl); field_clean(icon); field_clean(fmt);
-        if (fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-                    slug, name, ver, author, cat, date, dl, icon, fmt) < 0)
+        if (fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%u\n",
+                    slug, name, ver, author, cat, date, dl, icon, fmt,
+                    rows[i].cat, rows[i].cats) < 0)
             goto fail;
     }
     if (fflush(f) != 0) goto fail;
@@ -180,32 +183,45 @@ fail:
     return -1;
 }
 
-int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out)
+int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out,
+                  int *complete_out)
 {
     char *buf, *p;
     int n = 0;
     long stamp = 0;
+    int complete = 0;
+    int v5, v4, v3, v2;
+    if (complete_out) *complete_out = 0;
     if (!path || !rows || max <= 0) return -1;
     buf = bs_read_file(path, 4 * 1024 * 1024, NULL);
     if (!buf) return -1;
     p = buf;
-    if (strncmp(p, "# brewstore-vita-index v2 ", 26) != 0) { free(buf); return -1; }
+    v5 = strncmp(p, "# brewstore-vita-index v5 ", 26) == 0;
+    v4 = !v5 && strncmp(p, "# brewstore-vita-index v4 ", 26) == 0;
+    v3 = !v5 && !v4 && strncmp(p, "# brewstore-vita-index v3 ", 26) == 0;
+    v2 = !v5 && !v4 && !v3 && strncmp(p, "# brewstore-vita-index v2 ", 26) == 0;
+    if (!v5 && !v4 && !v3 && !v2) {
+        free(buf);
+        return -1;
+    }
     {
         char *eol = strchr(p, '\n');
+        int total = 0;
         if (!eol) { free(buf); return -1; }
-        stamp = strtol(p + 26, NULL, 10);
+        if (v5 || v4) sscanf(p + 26, "%ld %d %d", &stamp, &total, &complete);
+        else stamp = strtol(p + 26, NULL, 10);
         p = eol + 1;
     }
     while (*p && n < max) {
         char *eol = strchr(p, '\n');
-        char *fields[9];
+        char *fields[11];
         int nf;
         if (eol) *eol = 0;
         strip_eol(p);
         if (p[0]) {
             char line[1024];
             copy_str(line, sizeof(line), p);
-            nf = split_tabs(line, fields, 9);
+            nf = split_tabs(line, fields, v5 ? 11 : (v2 ? 9 : 10));
             if (nf >= 2 && fields[0][0] && fields[1][0]) {
                 BsRow *r = &rows[n];
                 memset(r, 0, sizeof(*r));
@@ -218,6 +234,21 @@ int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out)
                 if (nf >= 7) copy_str(r->downloads, sizeof(r->downloads), fields[6]);
                 if (nf >= 8) copy_str(r->icon, sizeof(r->icon), fields[7]);
                 if (nf >= 9) copy_str(r->format, sizeof(r->format), fields[8]);
+                if (v5) {
+                    r->cat = nf >= 10 ? atoi(fields[9]) : -1;
+                    r->cats = nf >= 11 ? (unsigned int)strtoul(fields[10], NULL, 10) : 0;
+                } else {
+                    r->cat = ((v4 || v3) && nf >= 10) ? atoi(fields[9]) : -1;
+                    r->cats = 0;
+                }
+                r->cats &= 0x3Fu;
+                if (r->cat < 0 || r->cat > 5) r->cat = -1;
+                if (r->cat >= 0 && !r->cats) r->cats = 1u << r->cat;
+                if (r->cats && r->cat < 0) {
+                    int b;
+                    for (b = 0; b < 6; b++)
+                        if (r->cats & (1u << b)) { r->cat = b; break; }
+                }
                 n++;
             }
         }
@@ -225,7 +256,18 @@ int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out)
         p = eol + 1;
     }
     free(buf);
+    if (!v5 && complete) complete = 0;
+    if (complete) {
+        int i;
+        for (i = 0; i < n; i++) {
+            if (rows[i].cats == 0 || (rows[i].cats & ~0x3Fu)) {
+                complete = 0;
+                break;
+            }
+        }
+    }
     if (stamp_out) *stamp_out = stamp;
+    if (complete_out) *complete_out = complete;
     return n;
 }
 

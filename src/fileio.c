@@ -1,7 +1,12 @@
 #include "fileio.h"
+#include "version.h"
+#include <psp2/appmgr.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 int bs_atomic_write(const char *path, const void *data, size_t len)
 {
@@ -32,6 +37,88 @@ int bs_atomic_write(const char *path, const void *data, size_t len)
         return -1;
     }
     return 0;
+}
+
+long long bs_free_space(const char *dev)
+{
+    uint64_t max_size = 0;
+    uint64_t free_size = 0;
+    if (!dev || !dev[0]) return -1;
+    if (sceAppMgrGetDevInfo(dev, &max_size, &free_size) < 0) return -1;
+    return (long long)free_size;
+}
+
+static void bs_cache_path(const char *dir, const char *key, char *out, size_t cap)
+{
+    unsigned int h = 2166136261u;
+    const unsigned char *p = (const unsigned char *)("bs-page-" BS_VERSION "|");
+    while (*p) {
+        h ^= *p++;
+        h *= 16777619u;
+    }
+    p = (const unsigned char *)key;
+    while (p && *p) {
+        h ^= *p++;
+        h *= 16777619u;
+    }
+    snprintf(out, cap, "%s/%08x.html", dir, h);
+}
+
+long long bs_cache_read(const char *dir, const char *key, char *buf, size_t cap,
+                        long ttl, int *stale)
+{
+    char path[256];
+    struct stat st;
+    FILE *f;
+    size_t len;
+    long age;
+
+    if (stale) *stale = 0;
+    if (!dir || !key || !buf || cap < 2) return -1;
+    bs_cache_path(dir, key, path, sizeof(path));
+    if (stat(path, &st) != 0) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    len = fread(buf, 1, cap - 1, f);
+    if (ferror(f) || (len == cap - 1 && fgetc(f) != EOF)) {
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    buf[len] = 0;
+    age = (long)(time(NULL) - st.st_mtime);
+    if (age < 0) age = 0;
+    if (ttl > 0 && age > ttl && stale) *stale = 1;
+    return (long long)len;
+}
+
+int bs_cache_write(const char *dir, const char *key, const void *data, size_t len)
+{
+    char path[256];
+    if (!dir || !key || !data || len == 0) return -1;
+    bs_cache_path(dir, key, path, sizeof(path));
+    return bs_atomic_write(path, data, len);
+}
+
+void bs_cache_prune(const char *dir, long max_age)
+{
+    DIR *d;
+    struct dirent *e;
+    time_t now = time(NULL);
+
+    if (!dir || max_age <= 0) return;
+    d = opendir(dir);
+    if (!d) return;
+    while ((e = readdir(d)) != NULL) {
+        char path[300];
+        struct stat st;
+        if (e->d_name[0] == '.') continue;
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >= (int)sizeof(path))
+            continue;
+        if (stat(path, &st) != 0) continue;
+        if (S_ISREG(st.st_mode) && (long)(now - st.st_mtime) > max_age) remove(path);
+    }
+    closedir(d);
 }
 
 char *bs_read_file(const char *path, size_t cap, size_t *len_out)
