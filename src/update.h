@@ -5,6 +5,8 @@
 #include "vpk_installer.h"
 #include "net.h"
 
+#define BS_UPDATE_DOWNLOADED 2
+
 int bs_update_configured(void);
 int bs_update_check(char *latest, size_t cap);
 int bs_update_install(const char *version, InstallProgressCallback cb,

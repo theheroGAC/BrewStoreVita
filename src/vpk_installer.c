@@ -172,7 +172,7 @@ static int makeHead(const char *path) {
         return -1;
     }
     void* sfo_buffer = malloc((size_t)fsize);
-    if (!sfo_buffer || sceIoRead(fd, sfo_buffer, (SceSize)fsize) != (SceSize)fsize) {
+    if (!sfo_buffer || (SceSize)sceIoRead(fd, sfo_buffer, (SceSize)fsize) != (SceSize)fsize) {
         free(sfo_buffer);
         sceIoClose(fd);
         return -1;
@@ -365,7 +365,7 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
         sceIoLseek(sfo_fd, 0, SCE_SEEK_SET);
         if (sz > 0 && sz <= 0x100000) {
             void* sbuf = malloc((size_t)sz);
-            if (sbuf && sceIoRead(sfo_fd, sbuf, (SceSize)sz) == (SceSize)sz) {
+            if (sbuf && (SceSize)sceIoRead(sfo_fd, sbuf, (SceSize)sz) == (SceSize)sz) {
                 getSfoString(sbuf, (size_t)sz, "TITLE_ID", title_id, sizeof(title_id));
             }
             free(sbuf);
@@ -393,16 +393,20 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
     return 0;
 }
 
-int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
+int vpk_app_info(const char *vpk_path, char *title_id, size_t title_id_cap,
+                 char *title, size_t title_cap)
 {
     zip_t *z;
     zip_stat_t sb;
     zip_file_t *zf;
     uint8_t *sfo;
     int err = 0;
+    int rc = 0;
     zip_int64_t idx;
-    if (!vpk_path || !title_id || title_id_cap < 2) return -1;
-    title_id[0] = 0;
+    if (!vpk_path) return -1;
+    if ((!title_id || title_id_cap < 2) && (!title || title_cap < 2)) return -1;
+    if (title_id && title_id_cap >= 2) title_id[0] = 0;
+    if (title && title_cap >= 2) title[0] = 0;
     z = zip_open(vpk_path, 0, &err);
     if (!z) return -2;
     idx = zip_name_locate(z, "sce_sys/param.sfo", 0);
@@ -440,12 +444,18 @@ int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
     sfo[sb.size] = 0;
     zip_fclose(zf);
     zip_close(z);
-    if (getSfoString(sfo, (size_t)sb.size, "TITLE_ID", title_id, (int)title_id_cap) != 0) {
-        free(sfo);
-        return -6;
-    }
+    if (title_id && title_id_cap >= 2 &&
+        getSfoString(sfo, (size_t)sb.size, "TITLE_ID", title_id, (int)title_id_cap) != 0)
+        rc = -6;
+    if (title && title_cap >= 2)
+        getSfoString(sfo, (size_t)sb.size, "TITLE", title, (int)title_cap);
     free(sfo);
-    return 0;
+    return rc;
+}
+
+int vpk_title_id(const char *vpk_path, char *title_id, size_t title_id_cap)
+{
+    return vpk_app_info(vpk_path, title_id, title_id_cap, NULL, 0);
 }
 
 static int valid_title_id(const char *title_id)

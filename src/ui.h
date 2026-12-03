@@ -56,6 +56,7 @@ enum {
 
 int ui_init(void);
 void ui_exit(void);
+void ui_tick(void);
 
 void ui_rect(float x, float y, float w, float h, unsigned int color);
 void ui_round_rect(float x, float y, float w, float h, float r, unsigned int color);
@@ -90,6 +91,10 @@ void ui_icon(int kind, float x, float y, float size, unsigned int color);
 void ui_button_glyph(int kind, float x, float y, float size, unsigned int color);
 float ui_button_hint(float x, float y, int kind, const char *label,
                      unsigned int color);
+void ui_icons_init(void);
+void ui_icons_exit(void);
+float ui_key_badge(float x, float y, const char *key, unsigned int key_color);
+void ui_battery(float x, float y, int pct, int charging, unsigned int color);
 void ui_pill(float x, float y, float h, unsigned int fg, unsigned int bg,
              const char *text);
 float ui_pill_width(float h, const char *text);

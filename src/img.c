@@ -24,13 +24,74 @@ int img_fetch(const char *url, unsigned char **out, size_t *len,
     return 0;
 }
 
+static unsigned int read_be32(const unsigned char *p)
+{
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+           ((unsigned int)p[2] << 8) | (unsigned int)p[3];
+}
+
+static int png_bounds_ok(const unsigned char *d, size_t len)
+{
+    size_t pos;
+    unsigned int ihdr_len, w, h;
+    if (!d || len < 33) return 0;
+    if (d[0] != 0x89 || d[1] != 'P' || d[2] != 'N' || d[3] != 'G' ||
+        d[4] != 0x0D || d[5] != 0x0A || d[6] != 0x1A || d[7] != 0x0A)
+        return 0;
+    ihdr_len = read_be32(d + 8);
+    if (ihdr_len != 13 || memcmp(d + 12, "IHDR", 4) != 0) return 0;
+    w = read_be32(d + 16);
+    h = read_be32(d + 20);
+    if (w == 0 || h == 0 || w > 2048 || h > 2048) return 0;
+    pos = 8;
+    while (pos + 12 <= len) {
+        unsigned int clen = read_be32(d + pos);
+        const unsigned char *ctype = d + pos + 4;
+        if (clen > len - pos - 12) return 0;
+        pos += 12 + (size_t)clen;
+        if (memcmp(ctype, "IEND", 4) == 0) return clen == 0;
+    }
+    return 0;
+}
+
+static int jpeg_bounds_ok(const unsigned char *d, size_t len)
+{
+    size_t pos = 2;
+    int saw_sof = 0;
+    if (!d || len < 4) return 0;
+    if (d[0] != 0xFF || d[1] != 0xD8 || d[2] != 0xFF) return 0;
+    while (pos < len) {
+        unsigned char m;
+        unsigned int seglen;
+        while (pos < len && d[pos] == 0xFF) pos++;
+        if (pos >= len) break;
+        m = d[pos++];
+        if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;
+        if (m == 0xD9) return saw_sof;
+        if (pos + 2 > len) return 0;
+        seglen = ((unsigned int)d[pos] << 8) | (unsigned int)d[pos + 1];
+        if (seglen < 2 || seglen > len - pos) return 0;
+        if ((m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) ||
+            (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
+            unsigned int h, w;
+            if (seglen < 7) return 0;
+            h = ((unsigned int)d[pos + 3] << 8) | (unsigned int)d[pos + 4];
+            w = ((unsigned int)d[pos + 5] << 8) | (unsigned int)d[pos + 6];
+            if (w == 0 || h == 0 || w > 2048 || h > 2048) return 0;
+            saw_sof = 1;
+        }
+        pos += seglen;
+        if (m == 0xDA) return saw_sof;
+    }
+    return 0;
+}
+
 vita2d_texture *img_texture(const unsigned char *data, size_t len)
 {
     if (!data || len < 8) return NULL;
-    if (data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
-        && data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+    if (png_bounds_ok(data, len))
         return vita2d_load_PNG_buffer(data);
-    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+    if (jpeg_bounds_ok(data, len))
         return vita2d_load_JPEG_buffer(data, (unsigned long)len);
     return NULL;
 }
@@ -50,7 +111,8 @@ int img_write_file(const char *path, const unsigned char *data, size_t len)
     return 0;
 }
 
-#define ICON_SLOTS 160
+#define ICON_SLOTS 96
+#define PENDING_CAP (ICON_SLOTS * 2)
 
 typedef struct {
     char url[192];
@@ -62,7 +124,7 @@ typedef struct {
 } IconSlot;
 
 static IconSlot g_slots[ICON_SLOTS];
-static vita2d_texture *g_pending_free[ICON_SLOTS];
+static vita2d_texture *g_pending_free[PENDING_CAP];
 static int g_pending_n;
 static SceUID g_lock = -1;
 static SceUID g_thread = -1;
@@ -70,7 +132,7 @@ static volatile int g_run;
 static int g_started;
 static unsigned int g_tick = 1;
 
-#define ICON_CACHE_DIR BS_DATA_DIR "/icons"
+#define ICON_CACHE_DIR BS_ICONS_DIR
 
 static void icon_cache_path(const char *url, char *out, size_t cap)
 {
@@ -134,10 +196,8 @@ static int icon_claim(const char *url)
     }
     if (victim < 0) return -1;
     if (g_slots[victim].tex) {
-        if (g_pending_n < ICON_SLOTS)
-            g_pending_free[g_pending_n++] = g_slots[victim].tex;
-        else
-            vita2d_free_texture(g_slots[victim].tex);
+        if (g_pending_n >= PENDING_CAP) return -1;
+        g_pending_free[g_pending_n++] = g_slots[victim].tex;
     }
     free(g_slots[victim].raw);
     memset(&g_slots[victim], 0, sizeof(g_slots[victim]));
@@ -202,8 +262,14 @@ void icons_init(void)
     if (g_lock < 0) return;
     g_run = 1;
     g_thread = sceKernelCreateThread("bs_icon_loader", icon_thread,
-                                     0x10000100, 0x40000, 0, 0, NULL);
-    if (g_thread < 0) { g_run = 0; return; }
+                                     0x10000105, 0x40000, 0, 0, NULL);
+    if (g_thread < 0) {
+        g_run = 0;
+        sceKernelDeleteMutex(g_lock);
+        g_lock = -1;
+        g_thread = -1;
+        return;
+    }
     sceKernelStartThread(g_thread, 0, NULL);
     g_started = 1;
 }
@@ -211,11 +277,18 @@ void icons_init(void)
 void icons_shutdown(void)
 {
     int i;
+    SceUInt timeout = 3000000;
     if (!g_started) return;
     g_run = 0;
-    sceKernelWaitThreadEnd(g_thread, NULL, NULL);
+    if (sceKernelWaitThreadEnd(g_thread, NULL, &timeout) < 0) {
+        g_thread = -1;
+        g_lock = -1;
+        g_started = 0;
+        return;
+    }
     sceKernelDeleteThread(g_thread);
     sceKernelDeleteMutex(g_lock);
+    vita2d_wait_rendering_done();
     for (i = 0; i < g_pending_n; i++)
         if (g_pending_free[i]) vita2d_free_texture(g_pending_free[i]);
     g_pending_n = 0;
@@ -231,45 +304,63 @@ void icons_shutdown(void)
 
 void icons_tick(void)
 {
-    int i;
+    int i, decoded = 0;
     if (!g_started) return;
     g_tick++;
     if (g_tick == 0) g_tick = 1;
-    for (i = 0; i < g_pending_n; i++)
-        if (g_pending_free[i]) vita2d_free_texture(g_pending_free[i]);
-    g_pending_n = 0;
-    for (i = 0; i < ICON_SLOTS; i++) {
+    if (g_pending_n > 0) {
+        vita2d_wait_rendering_done();
+        for (i = 0; i < g_pending_n; i++)
+            if (g_pending_free[i]) vita2d_free_texture(g_pending_free[i]);
+        g_pending_n = 0;
+    }
+    for (i = 0; i < ICON_SLOTS && decoded < 4; i++) {
+        unsigned char *raw = NULL;
+        size_t raw_len = 0;
+        vita2d_texture *tex = NULL;
+        sceKernelLockMutex(g_lock, 1, NULL);
         if (g_slots[i].state == 3) {
-            vita2d_texture *tex;
-            sceKernelLockMutex(g_lock, 1, NULL);
-            tex = img_texture(g_slots[i].raw, g_slots[i].raw_len);
-            free(g_slots[i].raw);
+            raw = g_slots[i].raw;
+            raw_len = g_slots[i].raw_len;
             g_slots[i].raw = NULL;
             g_slots[i].raw_len = 0;
-            g_slots[i].tex = tex;
-            g_slots[i].state = tex ? 4 : -1;
-            sceKernelUnlockMutex(g_lock, 1);
+            g_slots[i].state = 2;
         }
+        sceKernelUnlockMutex(g_lock, 1);
+        if (!raw) continue;
+        tex = img_texture(raw, raw_len);
+        free(raw);
+        sceKernelLockMutex(g_lock, 1, NULL);
+        g_slots[i].tex = tex;
+        g_slots[i].state = tex ? 4 : -1;
+        sceKernelUnlockMutex(g_lock, 1);
+        decoded++;
     }
 }
 
 int icon_ready(const char *url)
 {
-    int idx = icon_find(url);
-    return idx >= 0 && g_slots[idx].state == 4;
+    int idx, ready = 0;
+    if (!g_started || !url || !url[0]) return 0;
+    sceKernelLockMutex(g_lock, 1, NULL);
+    idx = icon_find(url);
+    ready = (idx >= 0 && g_slots[idx].state == 4);
+    sceKernelUnlockMutex(g_lock, 1);
+    return ready;
 }
 
 vita2d_texture *icon_get(const char *url)
 {
     int idx;
+    vita2d_texture *tex = NULL;
     if (!g_started || !url || !url[0]) return NULL;
     sceKernelLockMutex(g_lock, 1, NULL);
     idx = icon_find(url);
     if (idx >= 0) {
         g_slots[idx].last_used = g_tick;
+        if (g_slots[idx].state == 4) tex = g_slots[idx].tex;
         sceKernelUnlockMutex(g_lock, 1);
-        if (g_slots[idx].state == 4) return g_slots[idx].tex;
-        return NULL;
+        return tex;
     }
     idx = icon_claim(url);
     if (idx >= 0) {

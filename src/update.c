@@ -89,6 +89,7 @@ int bs_update_install(const char *version, InstallProgressCallback cb,
     char sha[65];
     int rc;
 
+    (void)cb;
     if (err && errcap) err[0] = 0;
     if (!bs_dir_exists(BS_UPDATE_DIR)) {
         mkdir(BS_UPDATE_DIR, 0777);
@@ -98,6 +99,11 @@ int bs_update_install(const char *version, InstallProgressCallback cb,
              (version && version[0]) ? version : "");
     snprintf(part, sizeof(part), "%s/%s.part", BS_UPDATE_DIR, base);
     snprintf(finalp, sizeof(finalp), "%s/%s", BS_UPDATE_DIR, base);
+    {
+        struct stat fst;
+        if (stat(finalp, &fst) == 0 && fst.st_size > 0)
+            return BS_UPDATE_DOWNLOADED;
+    }
     snprintf(url, sizeof(url), BS_UPDATE_DL_URL,
              g_tag[0] ? g_tag : (version && version[0] ? version : "latest"));
 
@@ -126,9 +132,5 @@ int bs_update_install(const char *version, InstallProgressCallback cb,
             return -1;
         }
     }
-    rc = vpk_install(finalp, cb);
-    if (rc == 0) remove(finalp);
-    if (rc != 0 && err && errcap)
-        snprintf(err, errcap, "Install failed (code %d).", rc);
-    return rc;
+    return BS_UPDATE_DOWNLOADED;
 }

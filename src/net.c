@@ -1,6 +1,7 @@
 #include "net.h"
 #include "sha256.h"
 #include <curl/curl.h>
+#include <openssl/crypto.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
@@ -14,13 +15,112 @@
 #include <unistd.h>
 #include <stdint.h>
 
-static int g_ready;
+static volatile int g_ready;
+static volatile int g_abort_all;
+static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static long g_dl_http;
 static int g_dl_curl;
 static int g_dl_errno;
 static char g_dl_curl_err[96];
 static char g_ca[512];
 static char g_net_mem[2 * 1024 * 1024] __attribute__((aligned(64)));
+static pthread_mutex_t *g_ssl_locks;
+static int g_ssl_num_locks;
+
+struct CRYPTO_dynlock_value {
+    pthread_mutex_t mutex;
+};
+
+static void ssl_lock_cb(int mode, int type, const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    if (!g_ssl_locks || type < 0 || type >= g_ssl_num_locks) return;
+    if (mode & CRYPTO_LOCK) pthread_mutex_lock(&g_ssl_locks[type]);
+    else pthread_mutex_unlock(&g_ssl_locks[type]);
+}
+
+static void ssl_id_cb(CRYPTO_THREADID *id)
+{
+    CRYPTO_THREADID_set_numeric(id, (unsigned long)sceKernelGetThreadId());
+}
+
+static struct CRYPTO_dynlock_value *ssl_dyn_create(const char *file, int line)
+{
+    struct CRYPTO_dynlock_value *v;
+    (void)file;
+    (void)line;
+    v = (struct CRYPTO_dynlock_value *)malloc(sizeof(*v));
+    if (!v) return NULL;
+    if (pthread_mutex_init(&v->mutex, NULL) != 0) {
+        free(v);
+        return NULL;
+    }
+    return v;
+}
+
+static void ssl_dyn_lock(int mode, struct CRYPTO_dynlock_value *v,
+                         const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    if (!v) return;
+    if (mode & CRYPTO_LOCK) pthread_mutex_lock(&v->mutex);
+    else pthread_mutex_unlock(&v->mutex);
+}
+
+static void ssl_dyn_destroy(struct CRYPTO_dynlock_value *v,
+                            const char *file, int line)
+{
+    (void)file;
+    (void)line;
+    if (!v) return;
+    pthread_mutex_destroy(&v->mutex);
+    free(v);
+}
+
+static int ssl_locks_init(void)
+{
+    int i, n;
+    if (g_ssl_locks) return 0;
+    n = CRYPTO_num_locks();
+    if (n <= 0) return 0;
+    g_ssl_locks = (pthread_mutex_t *)calloc((size_t)n, sizeof(pthread_mutex_t));
+    if (!g_ssl_locks) return -1;
+    for (i = 0; i < n; i++) {
+        if (pthread_mutex_init(&g_ssl_locks[i], NULL) != 0) {
+            int j;
+            for (j = 0; j < i; j++) pthread_mutex_destroy(&g_ssl_locks[j]);
+            free(g_ssl_locks);
+            g_ssl_locks = NULL;
+            return -1;
+        }
+    }
+    g_ssl_num_locks = n;
+    CRYPTO_THREADID_set_callback(ssl_id_cb);
+    CRYPTO_set_locking_callback(ssl_lock_cb);
+    CRYPTO_set_dynlock_create_callback(ssl_dyn_create);
+    CRYPTO_set_dynlock_lock_callback(ssl_dyn_lock);
+    CRYPTO_set_dynlock_destroy_callback(ssl_dyn_destroy);
+    return 0;
+}
+
+static void ssl_locks_shutdown(void)
+{
+    int i;
+    CRYPTO_set_dynlock_create_callback(NULL);
+    CRYPTO_set_dynlock_lock_callback(NULL);
+    CRYPTO_set_dynlock_destroy_callback(NULL);
+    CRYPTO_set_locking_callback(NULL);
+    CRYPTO_THREADID_set_callback(NULL);
+    if (g_ssl_locks) {
+        for (i = 0; i < g_ssl_num_locks; i++)
+            pthread_mutex_destroy(&g_ssl_locks[i]);
+        free(g_ssl_locks);
+        g_ssl_locks = NULL;
+    }
+    g_ssl_num_locks = 0;
+}
 
 static const char *store_ua(void)
 {
@@ -31,7 +131,20 @@ static const char *store_ua(void)
 
 int bs_net_ready(void)
 {
-    return g_ready;
+    return g_ready && !g_abort_all;
+}
+
+int bs_net_connected(void)
+{
+    int state = SCE_NETCTL_STATE_DISCONNECTED;
+    if (!g_ready || g_abort_all) return 0;
+    if (sceNetCtlInetGetState(&state) < 0) return 0;
+    return state == SCE_NETCTL_STATE_CONNECTED;
+}
+
+void bs_net_abort_all(void)
+{
+    g_abort_all = 1;
 }
 
 int bs_net_init(const char *ca_path)
@@ -39,45 +152,95 @@ int bs_net_init(const char *ca_path)
     FILE *f;
     SceNetInitParam p;
     int i;
-    if (g_ready) return 0;
-    if (!ca_path) return -2;
-    if (snprintf(g_ca, sizeof(g_ca), "%s", ca_path) >= (int)sizeof(g_ca))
+    int disconn_ticks = 0;
+    pthread_mutex_lock(&g_init_lock);
+    if (g_ready) {
+        pthread_mutex_unlock(&g_init_lock);
+        return 0;
+    }
+    if (!ca_path) {
+        pthread_mutex_unlock(&g_init_lock);
         return -2;
+    }
+    if (snprintf(g_ca, sizeof(g_ca), "%s", ca_path) >= (int)sizeof(g_ca)) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -2;
+    }
     f = fopen(g_ca, "rb");
-    if (!f) return -2;
+    if (!f) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -2;
+    }
     fclose(f);
     sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
     memset(&p, 0, sizeof(p));
     p.memory = g_net_mem;
     p.size = sizeof(g_net_mem);
     p.flags = 0;
-    if (sceNetInit(&p) < 0) return -1;
-    if (sceNetCtlInit() < 0) {
-        sceNetTerm();
+    if (sceNetInit(&p) < 0) {
+        pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
-    for (i = 0; i < 50; i++) {
+    if (sceNetCtlInit() < 0) {
+        sceNetTerm();
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
+    for (i = 0; i < 50 && !g_abort_all; i++) {
         int state = 0;
         if (sceNetCtlInetGetState(&state) < 0) break;
         if (state == SCE_NETCTL_STATE_CONNECTED) break;
+        if (state == SCE_NETCTL_STATE_DISCONNECTED) {
+            if (++disconn_ticks >= 5) break;
+        } else {
+            disconn_ticks = 0;
+        }
         sceKernelDelayThread(100000);
     }
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+    if (ssl_locks_init() != 0) {
         sceNetCtlTerm();
         sceNetTerm();
+        pthread_mutex_unlock(&g_init_lock);
         return -3;
     }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        ssl_locks_shutdown();
+        sceNetCtlTerm();
+        sceNetTerm();
+        pthread_mutex_unlock(&g_init_lock);
+        return -3;
+    }
+    g_abort_all = 0;
     g_ready = 1;
+    pthread_mutex_unlock(&g_init_lock);
     return 0;
 }
 
 void bs_net_shutdown(void)
 {
-    if (!g_ready) return;
+    pthread_mutex_lock(&g_init_lock);
+    if (!g_ready) {
+        pthread_mutex_unlock(&g_init_lock);
+        return;
+    }
+    g_abort_all = 1;
     curl_global_cleanup();
+    ssl_locks_shutdown();
     sceNetCtlTerm();
     sceNetTerm();
     g_ready = 0;
+    pthread_mutex_unlock(&g_init_lock);
+}
+
+static int abort_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                          curl_off_t ultotal, curl_off_t ulnow)
+{
+    (void)clientp;
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    return g_abort_all ? 1 : 0;
 }
 
 static CURL *easy_new(const char *url, long timeout)
@@ -101,6 +264,9 @@ static CURL *easy_new(const char *url, long timeout)
     curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, abort_xferinfo);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     return c;
 }
 
@@ -123,7 +289,7 @@ int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
     CURL *c;
     CURLcode rc;
     struct curl_slist *hdr = NULL;
-    if (!g_ready || !url || !buf || cap < 2) return -1;
+    if (!bs_net_ready() || !url || !buf || cap < 2) return -1;
     mem.buf = buf; mem.len = 0; mem.cap = cap; mem.over = 0;
     buf[0] = 0;
     c = easy_new(url, 30L);
@@ -175,7 +341,7 @@ int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
     GrowBuf mem;
     CURL *c;
     CURLcode rc;
-    if (!g_ready || !url || !out || !len_out || cap == 0) return -1;
+    if (!bs_net_ready() || !url || !out || !len_out || cap == 0) return -1;
     *out = NULL;
     *len_out = 0;
     memset(&mem, 0, sizeof(mem));
@@ -252,7 +418,7 @@ static size_t dl_write(void *ptr, size_t size, size_t nmemb, void *userdata)
     DlState *d = (DlState *)userdata;
     size_t n = size * nmemb;
     if (d->range_bad) return 0;
-    if (d->base + d->written + (long long)n > BS_DL_HARD_CAP) return 0;
+    if (d->base + d->written + (long long)n > BS_DL_HARD_CAP) { d->cap_hit = 1; return 0; }
     if (fwrite(ptr, 1, n, d->f) != n) {
         d->io_error = 1;
         d->io_errno = errno;
@@ -272,6 +438,7 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     if (dltotal >= 0) d->cl_seen = (long long)dltotal;
     total = dltotal > 0 ? d->base + (long long)dltotal : -1;
     if (total > BS_DL_HARD_CAP) { d->cap_hit = 1; return 1; }
+    if (g_abort_all) { d->cancel = 1; return 1; }
     if (d->progress &&
         d->progress(d->progress_ctx, d->base + (long long)dlnow, total))
         d->cancel = 1;
@@ -335,7 +502,11 @@ static int dl_is_transient(CURLcode rc)
 
 static int dl_retry_wait(void)
 {
-    sceKernelDelayThread(1000000);
+    int i;
+    for (i = 0; i < 10; i++) {
+        if (g_abort_all) return -1;
+        sceKernelDelayThread(100000);
+    }
     return 0;
 }
 
@@ -355,7 +526,7 @@ int bs_net_download(const char *url, const char *part_path,
     g_dl_curl = 0;
     g_dl_errno = 0;
     g_dl_curl_err[0] = 0;
-    if (!g_ready || !url || !part_path || !sha_hex_out) return BS_DL_ERR_TRANSPORT;
+    if (!bs_net_ready() || !url || !part_path || !sha_hex_out) return BS_DL_ERR_TRANSPORT;
     memset(&d, 0, sizeof(d));
     d.progress = progress;
     d.progress_ctx = progress_ctx;
@@ -458,7 +629,7 @@ int bs_net_download(const char *url, const char *part_path,
         if (d.cap_hit) return BS_DL_ERR_SIZE;
         if (rc != CURLE_OK) {
             if (attempt + 1 < max_attempts && dl_is_transient(rc)) {
-                dl_retry_wait();
+                if (dl_retry_wait() != 0) return BS_DL_CANCELLED;
                 continue;
             }
             return BS_DL_ERR_TRANSPORT;
@@ -478,7 +649,7 @@ int bs_net_download(const char *url, const char *part_path,
         if (d.base == 0 && d.http_code != 200) {
             if (attempt + 1 < max_attempts &&
                 (d.http_code == 429 || d.http_code >= 500)) {
-                dl_retry_wait();
+                if (dl_retry_wait() != 0) return BS_DL_CANCELLED;
                 continue;
             }
             return BS_DL_ERR_HTTP;

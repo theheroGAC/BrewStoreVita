@@ -159,7 +159,11 @@ void bs_shots_clear_app(const char *slug)
 
 void bs_shots_grid_reset(void)
 {
-    int i;
+    int i, any = 0;
+    for (i = 0; i < SHOT_TEX_SLOTS; i++) {
+        if (g_tex[i].tex) { any = 1; break; }
+    }
+    if (any) vita2d_wait_rendering_done();
     for (i = 0; i < SHOT_TEX_SLOTS; i++) {
         if (g_tex[i].tex) vita2d_free_texture(g_tex[i].tex);
         memset(&g_tex[i], 0, sizeof(g_tex[i]));
@@ -203,7 +207,10 @@ int bs_shots_grid_load(const char *slug, int index)
     }
     slot = g_tex_next;
     g_tex_next = (g_tex_next + 1) % SHOT_TEX_SLOTS;
-    if (g_tex[slot].tex) vita2d_free_texture(g_tex[slot].tex);
+    if (g_tex[slot].tex) {
+        vita2d_wait_rendering_done();
+        vita2d_free_texture(g_tex[slot].tex);
+    }
     memset(&g_tex[slot], 0, sizeof(g_tex[slot]));
     snprintf(g_tex[slot].slug, sizeof(g_tex[slot].slug), "%s", slug);
     g_tex[slot].index = index;
@@ -269,7 +276,7 @@ void bs_shots_init(void)
     g_pf_lock = sceKernelCreateMutex("bs_shot_lock", 0, 0, NULL);
     if (g_pf_lock < 0) { g_pf_lock = -1; return; }
     g_pf_run = 1;
-    g_pf_thread = sceKernelCreateThread("bs_shot_pf", pf_worker, 0x10000100,
+    g_pf_thread = sceKernelCreateThread("bs_shot_pf", pf_worker, 0x10000105,
                                         0x80000, 0, 0, NULL);
     if (g_pf_thread < 0) {
         g_pf_run = 0;

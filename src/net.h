@@ -5,6 +5,8 @@
 int bs_net_init(const char *ca_path);
 void bs_net_shutdown(void);
 int bs_net_ready(void);
+int bs_net_connected(void);
+void bs_net_abort_all(void);
 
 int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code);
 int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,

@@ -7,6 +7,8 @@ typedef struct {
     char title_id[16];
     char slug[96];
     char name[160];
+    char inst_ver[32];
+    char sfo_ver[16];
 } BsPin;
 
 #define BS_PINS_MAX 256
@@ -16,6 +18,9 @@ int bs_pins_save(const char *path, const BsPin *pins, int n);
 const BsPin *bs_pins_find(const BsPin *pins, int n, const char *title_id);
 int bs_pins_set(BsPin *pins, int *n, int max,
                 const char *title_id, const char *slug, const char *name);
+int bs_pins_set_ver(BsPin *pins, int *n, int max,
+                    const char *title_id, const char *slug, const char *name,
+                    const char *inst_ver, const char *sfo_ver);
 const char *bs_tier1_slug(const BsPin *pins, int n_pins,
                           const char *title_id);
 

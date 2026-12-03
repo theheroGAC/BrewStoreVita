@@ -53,3 +53,15 @@ int bs_ver_cmp_str(const char *a, const char *b)
     if (bs_ver_parse(a, &va) || bs_ver_parse(b, &vb)) return -2;
     return bs_ver_compare(&va, &vb);
 }
+
+int bs_ver_is_zero(const char *s)
+{
+    BsVer v;
+    int i;
+    if (!s || !s[0]) return 1;
+    if (bs_ver_parse(s, &v) != 0) return 0;
+    for (i = 0; i < v.n; i++) {
+        if (v.comp[i] != 0) return 0;
+    }
+    return 1;
+}

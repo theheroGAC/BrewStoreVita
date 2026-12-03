@@ -21,11 +21,13 @@ typedef struct {
 
 static FT_Library g_ft;
 static FT_Face g_face[2];
+static unsigned char *g_font_buf[2];
 static FTGlyph *g_glyphs[2];
 static unsigned long long *g_keys[2];
 static vita2d_texture *g_atlas;
 static unsigned int *g_atlas_px;
 static int g_atlas_x, g_atlas_y, g_atlas_row_h;
+static int g_need_reset;
 static int g_ready;
 
 static unsigned char *read_all(const char *path, size_t *len)
@@ -87,14 +89,23 @@ static int atlas_alloc(int w, int h, int *ox, int *oy)
 
 static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
 {
-    FT_Face face = g_face[bold];
-    FTGlyph *cache = g_glyphs[bold];
-    unsigned long long *keys = g_keys[bold];
-    unsigned long long key = glyph_key(size, cp);
-    unsigned int slot = glyph_hash(key);
+    FT_Face face;
+    FTGlyph *cache;
+    unsigned long long *keys;
+    unsigned long long key;
+    unsigned int slot;
     int probes;
 
-    if (!face || !cache) return NULL;
+    bold = bold ? 1 : 0;
+    if (size < 8) size = 8;
+    if (size > 96) size = 96;
+    face = g_face[bold];
+    cache = g_glyphs[bold];
+    keys = g_keys[bold];
+    key = glyph_key(size, cp);
+    slot = glyph_hash(key);
+
+    if (!face || !cache || !keys) return NULL;
     for (probes = 0; probes < GLYPH_CACHE; probes++) {
         unsigned int i = (slot + probes) & (GLYPH_CACHE - 1);
         if (!keys[i]) {
@@ -103,15 +114,17 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
             int ax, ay, bw, bh;
             FT_UInt gi;
 
-            keys[i] = key;
+            if (g_need_reset) return NULL;
             gi = FT_Get_Char_Index(face, cp);
             if (!gi) gi = FT_Get_Char_Index(face, '?');
-            if (!gi) { cache[i].valid = -1; return &cache[i]; }
+            if (!gi) { keys[i] = key; cache[i].valid = -1; return &cache[i]; }
             if (FT_Set_Pixel_Sizes(face, 0, (FT_UInt)size) != 0) {
+                keys[i] = key;
                 cache[i].valid = -1;
                 return &cache[i];
             }
             if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0) {
+                keys[i] = key;
                 cache[i].valid = -1;
                 return &cache[i];
             }
@@ -119,24 +132,17 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
             bm = &gs->bitmap;
             bw = (int)bm->width;
             bh = (int)bm->rows;
-            cache[i].xoff = gs->bitmap_left;
-            cache[i].yoff = gs->bitmap_top;
-            cache[i].advance = (float)gs->advance.x / 64.0f;
-            cache[i].valid = 0;
-            if (bw <= 0 || bh <= 0) return &cache[i];
-            if (atlas_alloc(bw, bh, &ax, &ay) != 0) {
-                atlas_reset_pen();
-                memset(g_atlas_px, 0, (size_t)ATLAS_SIZE * ATLAS_SIZE * 4);
-                memset(keys, 0, GLYPH_CACHE * sizeof(*keys));
-                memset(cache, 0, GLYPH_CACHE * sizeof(*cache));
+            if (bw <= 0 || bh <= 0) {
                 keys[i] = key;
                 cache[i].xoff = gs->bitmap_left;
                 cache[i].yoff = gs->bitmap_top;
                 cache[i].advance = (float)gs->advance.x / 64.0f;
-                if (atlas_alloc(bw, bh, &ax, &ay) != 0) {
-                    cache[i].valid = -1;
-                    return &cache[i];
-                }
+                cache[i].valid = 0;
+                return &cache[i];
+            }
+            if (atlas_alloc(bw, bh, &ax, &ay) != 0) {
+                g_need_reset = 1;
+                return NULL;
             }
             {
                 int r, c;
@@ -148,9 +154,11 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
                         dst[c] = (a << 24) | 0x00FFFFFFu;
                     }
                 }
-                vita2d_texture_set_filters(g_atlas,
-                    SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
             }
+            keys[i] = key;
+            cache[i].xoff = gs->bitmap_left;
+            cache[i].yoff = gs->bitmap_top;
+            cache[i].advance = (float)gs->advance.x / 64.0f;
             cache[i].x = ax;
             cache[i].y = ay;
             cache[i].w = bw;
@@ -160,7 +168,22 @@ static FTGlyph *glyph_get(int bold, unsigned int size, unsigned int cp)
         }
         if (keys[i] == key) return &cache[i];
     }
+    g_need_reset = 1;
     return NULL;
+}
+
+void ftext_tick(void)
+{
+    int i;
+    if (!g_ready || !g_need_reset || !g_atlas_px) return;
+    vita2d_wait_rendering_done();
+    atlas_reset_pen();
+    memset(g_atlas_px, 0, (size_t)ATLAS_SIZE * ATLAS_SIZE * 4);
+    for (i = 0; i < 2; i++) {
+        if (g_keys[i]) memset(g_keys[i], 0, GLYPH_CACHE * sizeof(*g_keys[i]));
+        if (g_glyphs[i]) memset(g_glyphs[i], 0, GLYPH_CACHE * sizeof(*g_glyphs[i]));
+    }
+    g_need_reset = 0;
 }
 
 static unsigned int utf8_decode(const char *s, unsigned int *cp)
@@ -229,6 +252,7 @@ void ftext_draw(int bold, int x, int y, unsigned int color, unsigned int size,
         if (g->valid == 1) {
             float gx = pen + g->xoff;
             float gy = (float)y - g->yoff;
+            if (vita2d_pool_free_space() < 2048) break;
             vita2d_draw_texture_tint_part_scale(g_atlas, gx, gy,
                 (float)g->x, (float)g->y, (float)g->w, (float)g->h,
                 1.0f, 1.0f, color);
@@ -258,21 +282,28 @@ int ftext_init(const char *reg_path, const char *bold_path)
     g_atlas = vita2d_create_empty_texture_format(ATLAS_SIZE, ATLAS_SIZE,
         SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
     if (!g_atlas) return -1;
+    vita2d_texture_set_filters(g_atlas,
+        SCE_GXM_TEXTURE_FILTER_LINEAR, SCE_GXM_TEXTURE_FILTER_LINEAR);
     g_atlas_px = vita2d_texture_get_datap(g_atlas);
     if (!g_atlas_px) return -1;
     memset(g_atlas_px, 0, (size_t)ATLAS_SIZE * ATLAS_SIZE * 4);
     atlas_reset_pen();
+    g_need_reset = 0;
 
     data = read_all(reg_path, &len);
     if (data && FT_New_Memory_Face(g_ft, data, (FT_Long)len, 0, &g_face[0]) != 0) {
         free(data);
+        data = NULL;
         g_face[0] = NULL;
     }
+    g_font_buf[0] = data;
     data = read_all(bold_path, &len);
     if (data && FT_New_Memory_Face(g_ft, data, (FT_Long)len, 0, &g_face[1]) != 0) {
         free(data);
+        data = NULL;
         g_face[1] = NULL;
     }
+    g_font_buf[1] = data;
     if (!g_face[0]) g_face[0] = g_face[1];
     if (!g_face[1]) g_face[1] = g_face[0];
     if (!g_face[0]) return -1;
@@ -293,16 +324,22 @@ void ftext_exit(void)
     if (g_face[0]) FT_Done_Face(g_face[0]);
     if (g_face[1] && g_face[1] != g_face[0]) FT_Done_Face(g_face[1]);
     for (i = 0; i < 2; i++) {
+        free(g_font_buf[i]);
         free(g_glyphs[i]);
         free(g_keys[i]);
+        g_font_buf[i] = NULL;
         g_glyphs[i] = NULL;
         g_keys[i] = NULL;
     }
-    if (g_atlas) vita2d_free_texture(g_atlas);
+    if (g_atlas) {
+        vita2d_wait_rendering_done();
+        vita2d_free_texture(g_atlas);
+    }
     g_atlas = NULL;
     g_atlas_px = NULL;
     if (g_ft) FT_Done_FreeType(g_ft);
     g_ft = NULL;
     g_face[0] = g_face[1] = NULL;
+    g_need_reset = 0;
     g_ready = 0;
 }

@@ -1,4 +1,5 @@
 #include "sfo.h"
+#include "vercmp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,7 +87,19 @@ int bs_sfo_read_file(const char *path, char *title_id, size_t title_id_size,
     if (title_id && bs_sfo_get_string(buf, (size_t)size, "TITLE_ID",
                                       title_id, title_id_size) == 0)
         rc = 0;
-    if (app_ver) bs_sfo_get_string(buf, (size_t)size, "APP_VER", app_ver, app_ver_size);
+    if (app_ver && app_ver_size > 0) {
+        if (bs_sfo_get_string(buf, (size_t)size, "APP_VER", app_ver, app_ver_size) != 0 ||
+            bs_ver_is_zero(app_ver)) {
+            char alt[32];
+            if (bs_sfo_get_string(buf, (size_t)size, "VERSION", alt, sizeof(alt)) == 0 &&
+                !bs_ver_is_zero(alt)) {
+                size_t an = strlen(alt);
+                if (an >= app_ver_size) an = app_ver_size - 1;
+                memcpy(app_ver, alt, an);
+                app_ver[an] = 0;
+            }
+        }
+    }
     if (title && title_size && bs_sfo_get_string(buf, (size_t)size, "TITLE",
                                                  title, title_size) != 0)
         bs_sfo_get_string(buf, (size_t)size, "STITLE", title, title_size);

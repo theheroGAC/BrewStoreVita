@@ -64,6 +64,14 @@ static void bs_cache_path(const char *dir, const char *key, char *out, size_t ca
     snprintf(out, cap, "%s/%08x.html", dir, h);
 }
 
+static int same_calendar_day(time_t a, time_t b)
+{
+    struct tm ta, tb;
+    if (a <= 0 || b <= 0) return 0;
+    if (!localtime_r(&a, &ta) || !localtime_r(&b, &tb)) return 0;
+    return ta.tm_year == tb.tm_year && ta.tm_yday == tb.tm_yday;
+}
+
 long long bs_cache_read(const char *dir, const char *key, char *buf, size_t cap,
                         long ttl, int *stale)
 {
@@ -71,6 +79,7 @@ long long bs_cache_read(const char *dir, const char *key, char *buf, size_t cap,
     struct stat st;
     FILE *f;
     size_t len;
+    time_t now;
     long age;
 
     if (stale) *stale = 0;
@@ -86,9 +95,11 @@ long long bs_cache_read(const char *dir, const char *key, char *buf, size_t cap,
     }
     fclose(f);
     buf[len] = 0;
-    age = (long)(time(NULL) - st.st_mtime);
+    now = time(NULL);
+    age = (long)(now - st.st_mtime);
     if (age < 0) age = 0;
-    if (ttl > 0 && age > ttl && stale) *stale = 1;
+    if (ttl > 0 && stale && (age > ttl || !same_calendar_day(st.st_mtime, now)))
+        *stale = 1;
     return (long long)len;
 }
 

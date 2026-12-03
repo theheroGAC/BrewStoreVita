@@ -13,37 +13,35 @@ static float fs(float size)
     return size * UI_FONT_SCALE;
 }
 
-static void ui_ring(float cx, float cy, float r, float th,
-                    unsigned int color, int segments)
-{
-    int i;
-    for (i = 0; i < segments; i++) {
-        float a0 = (float)i * 6.2831853f / segments;
-        float a1 = (float)(i + 1) * 6.2831853f / segments;
-        ui_line(cx + cosf(a0) * r, cy + sinf(a0) * r,
-                cx + cosf(a1) * r, cy + sinf(a1) * r, color);
-    }
-}
-
 int ui_init(void)
 {
-    return ftext_init(BS_FONT_PATH, BS_FONT_BOLD_PATH);
+    if (ftext_init(BS_FONT_PATH, BS_FONT_BOLD_PATH) != 0) return -1;
+    ui_icons_init();
+    return 0;
 }
 
 void ui_exit(void)
 {
+    ui_icons_exit();
     ftext_exit();
+}
+
+void ui_tick(void)
+{
+    ftext_tick();
 }
 
 void ui_rect(float x, float y, float w, float h, unsigned int color)
 {
     if (w <= 0 || h <= 0) return;
+    if (vita2d_pool_free_space() < 1024) return;
     vita2d_draw_rectangle(x, y, w, h, color);
 }
 
 void ui_dot(float cx, float cy, float radius, unsigned int color)
 {
     if (radius <= 0) return;
+    if (vita2d_pool_free_space() < 2048) return;
     vita2d_draw_fill_circle(cx, cy, radius, color);
 }
 
@@ -86,8 +84,13 @@ static unsigned int mix(unsigned int a, unsigned int b, float t)
 void ui_vgrad(float x, float y, float w, float h,
               unsigned int top, unsigned int bottom)
 {
-    int bands = (int)(h / 6.0f);
-    int i;
+    int bands, i;
+    if (w <= 0 || h <= 0) return;
+    if (top == bottom) {
+        ui_rect(x, y, w, h, top);
+        return;
+    }
+    bands = (int)(h / 6.0f);
     if (bands < 2) bands = 2;
     if (bands > 90) bands = 90;
     for (i = 0; i < bands; i++) {
@@ -107,6 +110,7 @@ void ui_shadow(float x, float y, float w, float h, float r, unsigned int alpha)
 
 void ui_line(float x0, float y0, float x1, float y1, unsigned int color)
 {
+    if (vita2d_pool_free_space() < 1024) return;
     vita2d_draw_line(x0, y0, x1, y1, color);
 }
 
@@ -179,9 +183,9 @@ static size_t utf8_next(const char *s)
 {
     unsigned char c = (unsigned char)s[0];
     if (c < 0x80) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
+    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) return 2;
+    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) return 3;
+    if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) return 4;
     return 1;
 }
 
@@ -285,6 +289,27 @@ float ui_pill_width(float h, const char *text)
     return ui_text_width(h * 0.62f, text) + h * 1.15f;
 }
 
+void ui_battery(float x, float y, int pct, int charging, unsigned int color)
+{
+    float bx = charging ? x + 9.0f : x;
+    unsigned int frame = charging ? color : C_MUTED;
+    float fw;
+    if (charging) {
+        ui_line(x + 4.5f, y + 0.5f, x + 1.0f, y + 5.5f, C_ACCENT);
+        ui_line(x + 1.0f, y + 5.5f, x + 5.5f, y + 5.5f, C_ACCENT);
+        ui_line(x + 5.5f, y + 5.5f, x + 2.0f, y + 10.5f, C_ACCENT);
+        ui_line(x + 5.5f, y + 0.5f, x + 2.0f, y + 5.5f, C_ACCENT);
+        ui_line(x + 4.5f, y + 5.5f, x + 1.0f, y + 10.5f, C_ACCENT);
+    }
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    ui_round_border(bx, y, 20.0f, 11.0f, 2.5f, 1.2f, frame, C_BG2);
+    ui_rect(bx + 20.0f, y + 3.0f, 2.5f, 5.0f, frame);
+    fw = 15.0f * (float)pct / 100.0f;
+    if (pct > 0 && fw < 2.0f) fw = 2.0f;
+    if (fw > 0.0f) ui_round_rect(bx + 2.5f, y + 2.5f, fw, 6.0f, 1.0f, color);
+}
+
 void ui_pill(float x, float y, float h, unsigned int fg, unsigned int bg,
              const char *text)
 {
@@ -300,6 +325,7 @@ void ui_texture(vita2d_texture *tex, float x, float y, float w, float h,
 {
     float tw, th, scale;
     if (!tex || w <= 0 || h <= 0) return;
+    if (vita2d_pool_free_space() < 1024) return;
     tw = (float)vita2d_texture_get_width(tex);
     th = (float)vita2d_texture_get_height(tex);
     if (tw <= 0 || th <= 0) return;
@@ -314,15 +340,15 @@ float ui_button_hint(float x, float y, int kind, const char *label,
                      unsigned int color)
 {
     ui_button_glyph(kind, x, y + 1.0f, 16.0f, color);
-    ui_text_top(x + 22.0f, y + 1.0f, 12.0f, C_MUTED, label);
-    return 22.0f + ui_text_width(12.0f, label);
+    if (!label || !label[0]) return 18.0f;
+    ui_text_top(x + 23.0f, y + 1.0f, 12.0f, C_MUTED, label);
+    return 23.0f + ui_text_width(12.0f, label);
 }
 
 float ui_key_hint(float x, float y, const char *key, const char *label,
                   unsigned int key_color)
 {
-    float h = 18.0f;
-    float kw;
+    float bw;
     if (key && strcmp(key, "X") == 0)
         return ui_button_hint(x, y, UI_BTN_CROSS, label, key_color);
     if (key && strcmp(key, "O") == 0)
@@ -331,41 +357,11 @@ float ui_key_hint(float x, float y, const char *key, const char *label,
         return ui_button_hint(x, y, UI_BTN_TRIANGLE, label, key_color);
     if (key && strcmp(key, "SQR") == 0)
         return ui_button_hint(x, y, UI_BTN_SQUARE, label, key_color);
-    if (key && (strcmp(key, "MOVE") == 0 || strcmp(key, "EXIT") == 0)) {
-        ui_ring(x + 9.5f, y + 9.0f, 7.5f, 2.0f, key_color, 24);
-        if (key[0] == 'M') ui_dot(x + 9.5f, y + 9.0f, 3.4f, key_color);
-        else {
-            ui_rect(x + 8.6f, y + 3.5f, 1.8f, 7.0f, key_color);
-            ui_rect(x + 8.1f, y + 3.0f, 2.8f, 1.5f, key_color);
-        }
-        ui_text_top(x + 26.0f, y + 1.0f, 12.0f, C_MUTED, label);
-        return 26.0f + ui_text_width(12.0f, label);
+    bw = ui_key_badge(x, y, key, key_color);
+    if (bw > 0.0f) {
+        if (!label || !label[0]) return bw;
+        ui_text_top(x + bw + 6.0f, y + 1.0f, 12.0f, C_MUTED, label);
+        return bw + 6.0f + ui_text_width(12.0f, label);
     }
-    if (key && strcmp(key, "STA") == 0) {
-        ui_round_border(x + 1.0f, y + 4.0f, 17.0f, 6.5f, 3.2f, 1.2f, key_color, 0x66120D09);
-        ui_text_top(x + 26.0f, y + 1.0f, 12.0f, C_MUTED, label);
-        return 26.0f + ui_text_width(12.0f, label);
-    }
-    if (key && strcmp(key, "SEL") == 0) {
-        ui_round_border(x + 2.5f, y + 4.5f, 14.0f, 5.5f, 2.7f, 1.2f, key_color, 0x66120D09);
-        ui_text_top(x + 24.0f, y + 1.0f, 12.0f, C_MUTED, label);
-        return 24.0f + ui_text_width(12.0f, label);
-    }
-    if (key && (strcmp(key, "L") == 0 || strcmp(key, "R") == 0 ||
-                strcmp(key, "L/R") == 0)) {
-        if (key[2] == '/') {
-            ui_round_border(x + 1.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
-            ui_round_border(x + 19.0f, y + 2.0f, 15.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
-        } else {
-            ui_round_border(x + 1.0f, y + 2.0f, 18.0f, 9.0f, 4.5f, 1.2f, key_color, 0x66120D09);
-        }
-        ui_text_top(x + 42.0f, y + 1.0f, 12.0f, C_MUTED, label);
-        return 42.0f + ui_text_width(12.0f, label);
-    }
-    kw = ui_text_width_bold(11.0f, key) + 14.0f;
-    ui_round_rect(x, y, kw, h, 5.0f, 0xFF2A2016);
-    ui_round_border(x, y, kw, h, 5.0f, 1.0f, key_color, 0);
-    ui_text_center_bold(x + kw * 0.5f, y + 13.0f, 11.0f, key_color, key);
-    ui_text_top(x + kw + 6.0f, y + 1.0f, 12.0f, C_MUTED, label);
-    return kw + 6.0f + ui_text_width(12.0f, label);
+    return 0.0f;
 }
