@@ -5,6 +5,8 @@ typedef struct {
     int sort_mode;
     int confirm_install;
     int sync_minutes;
+    int keep_awake;
+    int queue_power;
 } BsSettings;
 
 void bs_settings_defaults(BsSettings *s);

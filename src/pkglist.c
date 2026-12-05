@@ -1,4 +1,5 @@
 #include "pkglist.h"
+#include "vpk_installer.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,16 +38,22 @@ int bs_pkg_scan(const char *dir, BsPkgFile *out, int max,
     while ((de = readdir(d)) != NULL && n < max) {
         char path[1024];
         struct stat st;
-        int is_part;
+        int is_part = 0;
+        int kind = 0;
         if (de->d_name[0] == '.') continue;
         if (strlen(de->d_name) >= sizeof(out[n].name)) continue;
-        if (has_suffix_ci(de->d_name, ".part")) is_part = 1;
-        else if (has_suffix_ci(de->d_name, ".vpk") || has_suffix_ci(de->d_name, ".pkg"))
-            is_part = 0;
-        else continue;
-        if (!has_suffix_ci(de->d_name, ".vpk") && !has_suffix_ci(de->d_name, ".pkg")
-            && !has_suffix_ci(de->d_name, ".vpk.part") && !has_suffix_ci(de->d_name, ".pkg.part"))
+        if (has_suffix_ci(de->d_name, ".vpk.part") ||
+            has_suffix_ci(de->d_name, ".pkg.part") ||
+            has_suffix_ci(de->d_name, ".zip.part")) {
+            is_part = 1;
+            kind = 1;
+        } else if (has_suffix_ci(de->d_name, ".vpk") || has_suffix_ci(de->d_name, ".pkg")) {
+            kind = 0;
+        } else if (has_suffix_ci(de->d_name, ".zip")) {
+            kind = 2;
+        } else {
             continue;
+        }
         if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name)
                 >= (int)sizeof(path))
             continue;
@@ -56,6 +63,14 @@ int bs_pkg_scan(const char *dir, BsPkgFile *out, int max,
         out[n].size = (long long)st.st_size;
         out[n].mtime = (long)st.st_mtime;
         out[n].is_part = is_part;
+        out[n].kind = kind;
+        if (kind == 0 && has_suffix_ci(de->d_name, ".vpk")) {
+            if (vpk_app_info(path, out[n].title_id, sizeof(out[n].title_id),
+                             out[n].title, sizeof(out[n].title)) < 0) {
+                out[n].title_id[0] = 0;
+                out[n].title[0] = 0;
+            }
+        }
         total += out[n].size;
         n++;
     }

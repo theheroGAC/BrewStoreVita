@@ -349,8 +349,13 @@ static void norm_version(char *v)
     size_t n;
     const char *p = v;
     while (*p == ' ' || *p == '\t') p++;
-    if (*p == 'v' || *p == 'V') p++;
-    if (*p == '.') p++;
+    if (strncasecmp(p, "version", 7) == 0 && !isalnum((unsigned char)p[7]))
+        p += 7;
+    else if (strncasecmp(p, "ver", 3) == 0 && !isalnum((unsigned char)p[3]))
+        p += 3;
+    else if (*p == 'v' || *p == 'V')
+        p++;
+    while (*p == '.' || *p == ':' || *p == ' ' || *p == '\t') p++;
     copy_cstr(tmp, sizeof(tmp), p);
     trim(tmp);
     n = strlen(tmp);
@@ -898,6 +903,8 @@ int bs_parse_detail(const char *html, BsDetail *out)
         }
     }
 
+    if (!out->version[0] && out->release_version[0])
+        copy_cstr(out->version, sizeof(out->version), out->release_version);
     norm_version(out->version);
     return 0;
 }

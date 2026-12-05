@@ -3,38 +3,35 @@
 A homebrew store front-end for the PlayStation Vita that browses the
 [Brewology](https://store.brewology.com/vita) catalog directly on the console.
 
-Version 1.00
+Version 1.04 — built for PS Vita (`BREWSVITA`)
 
 ## Features
 
-- Browse the full Brewology catalog: categories, search, pagination.
-- Download `.vpk` / `.pkg` files straight to `ux0:pkgs`.
-- Resumable downloads: interrupted files keep a `.part` copy and continue
-  where they stopped. Automatic retries on network errors, HTTP 429 and 5xx.
-- Cancel a download at any time with `X` or `O`.
-- Install VPKs on the console using the Vita promoter (no PC needed), then
-  launch the installed app directly.
-- After a download you can choose: install and launch, install only, or keep
-  the file in `ux0:pkgs`.
-- Packages screen: browse downloaded files, install with `X`, delete with
-  `SQR`, search the catalog with `TRI`.
-- Plugins are downloaded only — they are never installed or launched.
-- Installed-apps index and update comparison against the catalog.
-- Favorites, download queue, screenshots viewer.
-- SHA-256 verification when the store provides a hash.
+- **Full Brewology Catalog**: Browse New, Apps, Games, Emulators, Plugins, and Dev categories with sorting, filtering (`READY VPK`, `NEEDS DATA`, `PLUGIN`, updates, installed status), favorites, screenshots viewer, and local/web search.
+- **Full Touchscreen & Physical Controls**: Full front touchscreen support across every screen, header, footer, tab, list, and dialog (tap to open/select, drag to scroll, swipe left/right to turn pages/tabs) alongside full D-Pad, left stick, and button controls.
+- **Resumable Downloads & Background Queue**: Download `.vpk`, `.pkg`, and `.zip` files to `ux0:pkgs` with `.part` resume, automatic retries, pause/resume from the header, Download All queue mode, and persistent History with Retry/Install.
+- **Anti-Standby & Free-Space Pre-Check**: Keeps Wi-Fi awake (`sceKernelPowerTick`) during active downloads/sync and estimates real `ux0:` space needed (package + extraction + promotion) before starting.
+- **Night Mode (`After queue finishes`)**: Configure BrewStore in Settings to sleep automatically after finishing a queued batch, or smart-sleep / reboot if a plugin (`.skprx`/`.suprx`) was downloaded.
+- **On-Console VPK & Data Installation**: Install VPKs on console with PromoterUtil (`head.bin` + `updater.vpk` self-updater support), optionally launch after install, or extract data archives to `ux0:data/`.
+- **Smart Installed Version & Update Detection**: Scans `ux0:app` using `param.sfo`, version text/Lua files, and compressed/uncompressed FSELF `eboot.bin` binaries (`PT_LOAD` segments) to detect real versions (even when `param.sfo` reports `00.00` or `01.00`, such as VitaDB Downloader), plus manual catalog linking, app launching, dependency checks, and uninstall (`SQUARE`, or `TRIANGLE` to remove `ux0:data/<TITLE_ID>`).
+- **Backup & SD2Vita Migration**: Export and restore favorites, queue, catalog links, and installed-app modlist via `ux0:data/BrewStore/backup.txt`.
+- **Offline Index & Caching**: Background catalog sync every 30 minutes (configurable), HTML/icon/screenshot disk caches in `ux0:data/BrewStore/`, and SHA-256 verification.
 
 ## Controls
 
-| Button | Action |
+| Input | Action |
 | --- | --- |
-| X | Confirm / download / install |
-| O | Back / cancel |
-| D-pad / stick | Navigate |
-| L / R | Change page |
-| TRI | Add to queue / screenshots |
-| SQR | Favorite / delete file |
-| SEL | Sort / extra actions |
-| START + SELECT | Exit |
+| Touch (Front) | Tap cards, tabs, pills, footer hints, dialogs; drag to scroll; swipe left/right for pages/tabs |
+| `X` | Open / Confirm / Download / Install |
+| `O` | Back / Cancel / Clear filter |
+| D-pad / Left stick | Navigate and scroll |
+| `L` / `R` | Change page or tab |
+| `TRI` | Add to queue / Filter / Refresh / Screenshots reload |
+| `SQR` | Favorite / Delete / Uninstall / Backup |
+| `SEL` | Sort / Screenshots / Settings (Home) / Clean up |
+| `STA` | Search / Pause download / App actions / Queue all |
+| `DPAD_L` / `DPAD_R` | Switch search source / Clear NEW / Toggle queue in lists |
+| `STA` + `SEL` (hold 1s) | Exit BrewStore |
 
 ## Building
 

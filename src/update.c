@@ -16,10 +16,76 @@
 #define BS_UPDATE_DIR "ux0:pkgs"
 
 static char g_tag[64];
+static char g_notes[2048];
 
 int bs_update_configured(void)
 {
     return 1;
+}
+
+const char *bs_update_notes(void)
+{
+    return g_notes;
+}
+
+static void json_body(const char *buf, char *out, size_t cap)
+{
+    const char *p = strstr(buf, "\"body\"");
+    const char *s;
+    size_t n = 0;
+    int line_start = 1;
+    out[0] = 0;
+    if (!p || cap < 2) return;
+    p = strchr(p, ':');
+    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return;
+    s = p + 1;
+    while (*s && *s != '"' && n + 2 < cap) {
+        unsigned char ch = (unsigned char)*s++;
+        if (ch == '\\') {
+            char esc = *s++;
+            if (!esc) break;
+            if (esc == 'n') {
+                out[n++] = '\n';
+                line_start = 1;
+            } else if (esc == 'r') {
+                continue;
+            } else if (esc == 't') {
+                out[n++] = ' ';
+            } else if (esc == 'u') {
+                int k;
+                for (k = 0; k < 4 && s[k]; k++) ;
+                s += k;
+            } else {
+                out[n++] = esc;
+                line_start = 0;
+            }
+            continue;
+        }
+        if (line_start && (ch == '#' || ch == ' ')) {
+            while (ch == '#' && *s == '#') s++;
+            if (*s == ' ') s++;
+            continue;
+        }
+        if (line_start && ch == '*' && *s == ' ') {
+            out[n++] = '-';
+            out[n++] = ' ';
+            s++;
+            line_start = 0;
+            continue;
+        }
+        if (ch == '*' && *s == '*') {
+            s++;
+            continue;
+        }
+        if (ch >= 0x80) continue;
+        out[n++] = (char)ch;
+        line_start = (ch == '\n');
+    }
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == ' ')) n--;
+    out[n] = 0;
 }
 
 static int json_tag(const char *buf, char *tag, size_t cap)
@@ -57,13 +123,14 @@ static void norm_version(const char *tag, char *ver, size_t cap)
 
 int bs_update_check(char *latest, size_t cap)
 {
-    static char buf[24576];
+    static char buf[32768];
     char ver[48];
     long http = 0;
 
     if (!latest || cap < 2) return 0;
     latest[0] = 0;
     g_tag[0] = 0;
+    g_notes[0] = 0;
     memset(buf, 0, sizeof(buf));
     if (bs_net_fetch(BS_UPDATE_API_URL, buf, sizeof(buf) - 1, &http) <= 0)
         return -1;
@@ -73,6 +140,7 @@ int bs_update_check(char *latest, size_t cap)
     if (!ver[0]) return -1;
     if (bs_ver_cmp_str(ver, BS_VERSION) > 0) {
         snprintf(latest, cap, "%s", ver);
+        json_body(buf, g_notes, sizeof(g_notes));
         return 1;
     }
     return 0;

@@ -15,6 +15,7 @@ enum {
     SP_SQUARE,
     SP_MOVE,
     SP_EXIT,
+    SP_DPAD_L,
     SP_DPAD_R,
     SP_L_BASE,
     SP_L_RIM,
@@ -38,6 +39,7 @@ static const SpriteRect SP_RECTS[SP_COUNT] = {
     {242,  2, 44, 44 },
     {290,  2, 44, 44 },
     {338,  2, 44, 44 },
+    {434,  2, 44, 44 },
     {386,  2, 44, 44 },
     {  2, 50, 48, 40 },
     { 54, 50, 48, 40 },
@@ -194,14 +196,6 @@ static float shape_sd(int sp, float px, float py, const SpriteRect *rc)
     }
     case SP_EXIT:
         return sd_power_glyph(u, v, 0.50f, 0.11f) * R;
-    case SP_DPAD_R: {
-        float d1 = sd_segment(u, v, -0.36f, 0.0f, 0.34f, 0.0f) - 0.105f;
-        float d2 = sd_segment(u, v, 0.06f, -0.29f, 0.34f, 0.0f) - 0.105f;
-        float d3 = sd_segment(u, v, 0.06f, 0.29f, 0.34f, 0.0f) - 0.105f;
-        float d = d1 < d2 ? d1 : d2;
-        if (d3 < d) d = d3;
-        return d * R;
-    }
     case SP_L_BASE:
         return sd_asym_box(px, py, 19.2f, 15.2f, 10.5f, 4.0f, 4.0f, 4.0f);
     case SP_L_RIM:
@@ -235,8 +229,25 @@ static void render_sprite(unsigned int *dst, int stride, int sp)
                     for (sx = 0; sx < 4; sx++) {
                         float px = (float)x + ((float)sx + 0.5f) * 0.25f - cx;
                         float py = (float)y + ((float)sy + 0.5f) * 0.25f - cy;
-                        float d = shape_sd(sp, px, py, rc);
-                        cov += smooth_cov(d, 0.9f);
+                        if (sp == SP_DPAD_L || sp == SP_DPAD_R) {
+                            float R = 17.2f;
+                            float u = px / R;
+                            float v = py / R;
+                            float dir = (sp == SP_DPAD_L) ? -1.0f : 1.0f;
+                            float dh = sd_round_box(u, v, 0.54f, 0.17f, 0.055f);
+                            float dv = sd_round_box(u, v, 0.17f, 0.54f, 0.055f);
+                            float dc = dh < dv ? dh : dv;
+                            float hole = -(sd_circle(u, v, 0.075f));
+                            float da = sd_round_box(u - dir * 0.345f, v, 0.215f, 0.185f, 0.065f);
+                            float c_bg, c_hi;
+                            if (hole > dc) dc = hole;
+                            c_bg = smooth_cov(dc * R, 0.9f) * 0.30f;
+                            c_hi = smooth_cov(da * R, 0.9f);
+                            cov += (c_hi > c_bg ? c_hi : c_bg);
+                        } else {
+                            float d = shape_sd(sp, px, py, rc);
+                            cov += smooth_cov(d, 0.9f);
+                        }
                     }
                 }
                 cov *= 1.0f / 16.0f;
@@ -370,6 +381,14 @@ float ui_key_badge(float x, float y, const char *key, unsigned int key_color)
     if (strcmp(key, "EXIT") == 0) {
         if (g_btn_atlas) {
             draw_circle_badge(SP_EXIT, x + 0.5f, y + 1.0f, 16.0f, key_color);
+            return 19.0f;
+        }
+        ui_dot(x + 9.0f, y + 9.0f, 7.0f, key_color);
+        return 19.0f;
+    }
+    if (strcmp(key, "DPAD_L") == 0) {
+        if (g_btn_atlas) {
+            draw_circle_badge(SP_DPAD_L, x + 0.5f, y + 1.0f, 16.0f, key_color);
             return 19.0f;
         }
         ui_dot(x + 9.0f, y + 9.0f, 7.0f, key_color);

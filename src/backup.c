@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BACKUP_HEADER "# brewstore-vita-backup v1"
+#define BACKUP_HEADER_V1 "# brewstore-vita-backup v1"
+#define BACKUP_HEADER_V2 "# brewstore-vita-backup v2"
 
 static void copy_str(char *out, size_t cap, const char *s)
 {
@@ -53,11 +54,15 @@ static int split(char *line, char **fields, int max)
     return nf;
 }
 
-int bs_backup_write(const char *path, const BsFav *favs, int fav_n,
-                    const BsQueueItem *q, int q_n)
+int bs_backup_write_full(const char *path, const BsFav *favs, int fav_n,
+                         const BsQueueItem *q, int q_n,
+                         const BsPin *pins, int pin_n,
+                         const BsModEntry *mods, int mod_n)
 {
-    size_t cap = 256 + (size_t)(fav_n > 0 ? fav_n : 0) * 340 +
-                 (size_t)(q_n > 0 ? q_n : 0) * 1700;
+    size_t cap = 512 + (size_t)(fav_n > 0 ? fav_n : 0) * 340 +
+                 (size_t)(q_n > 0 ? q_n : 0) * 1700 +
+                 (size_t)(pin_n > 0 ? pin_n : 0) * 380 +
+                 (size_t)(mod_n > 0 ? mod_n : 0) * 340;
     size_t len = 0;
     char *buf;
     int i, rc;
@@ -65,7 +70,7 @@ int bs_backup_write(const char *path, const BsFav *favs, int fav_n,
     if (!path) return -1;
     buf = (char *)malloc(cap);
     if (!buf) return -1;
-    len += (size_t)snprintf(buf + len, cap - len, "%s\n", BACKUP_HEADER);
+    len += (size_t)snprintf(buf + len, cap - len, "%s\n", BACKUP_HEADER_V2);
     for (i = 0; i < fav_n; i++) {
         char slug[96], name[160], ver[32];
         copy_str(slug, sizeof(slug), favs[i].slug);
@@ -103,20 +108,66 @@ int bs_backup_write(const char *path, const BsFav *favs, int fav_n,
                                 q[i].state, slug, name, ver, fname, sha, size,
                                 url, fmt);
     }
+    if (pins && pin_n > 0) {
+        for (i = 0; i < pin_n; i++) {
+            char tid[16], slug[96], name[160], iver[32], sver[16];
+            copy_str(tid, sizeof(tid), pins[i].title_id);
+            copy_str(slug, sizeof(slug), pins[i].slug);
+            copy_str(name, sizeof(name), pins[i].name);
+            copy_str(iver, sizeof(iver), pins[i].inst_ver);
+            copy_str(sver, sizeof(sver), pins[i].sfo_ver);
+            field_clean(tid);
+            field_clean(slug);
+            field_clean(name);
+            field_clean(iver);
+            field_clean(sver);
+            if (!tid[0] || !slug[0]) continue;
+            if (len + 380 >= cap) { free(buf); return -1; }
+            len += (size_t)snprintf(buf + len, cap - len,
+                                    "P\t%s\t%s\t%s\t%s\t%s\n",
+                                    tid, slug, name, iver, sver);
+        }
+    }
+    if (mods && mod_n > 0) {
+        for (i = 0; i < mod_n; i++) {
+            char slug[96], tid[16], name[160], ver[32];
+            copy_str(slug, sizeof(slug), mods[i].slug);
+            copy_str(tid, sizeof(tid), mods[i].title_id);
+            copy_str(name, sizeof(name), mods[i].name);
+            copy_str(ver, sizeof(ver), mods[i].version);
+            field_clean(slug);
+            field_clean(tid);
+            field_clean(name);
+            field_clean(ver);
+            if (!slug[0]) continue;
+            if (len + 340 >= cap) { free(buf); return -1; }
+            len += (size_t)snprintf(buf + len, cap - len,
+                                    "M\t%s\t%s\t%s\t%s\n",
+                                    slug, tid, name, ver);
+        }
+    }
     rc = bs_atomic_write(path, buf, len);
     free(buf);
     return rc;
 }
 
-int bs_backup_read(const char *path, BsFav *favs, int *fav_n, int fav_max,
-                   BsQueueItem *q, int *q_n, int q_max)
+int bs_backup_write(const char *path, const BsFav *favs, int fav_n,
+                    const BsQueueItem *q, int q_n)
+{
+    return bs_backup_write_full(path, favs, fav_n, q, q_n, NULL, 0, NULL, 0);
+}
+
+int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
+                        BsQueueItem *q, int *q_n, int q_max,
+                        BsPin *pins, int *pin_n, int pin_max,
+                        BsModEntry *mods, int *mod_n, int mod_max)
 {
     char *buf, *p;
-    int fn = 0, qn = 0, header_ok = 0, restored = 0;
+    int fn = 0, qn = 0, pn = 0, mn = 0, header_ok = 0, restored = 0;
 
     if (!path || !favs || !fav_n || !q || !q_n) return -1;
     if (fav_max <= 0 || q_max <= 0) return -1;
-    buf = bs_read_file(path, 512 * 1024, NULL);
+    buf = bs_read_file(path, 1024 * 1024, NULL);
     if (!buf) return -1;
 
     p = buf;
@@ -134,7 +185,11 @@ int bs_backup_read(const char *path, BsFav *favs, int *fav_n, int fav_max,
                 line[--ln] = 0;
         }
         if (!header_ok) {
-            if (strcmp(line, BACKUP_HEADER) != 0) { free(buf); return -1; }
+            if (strcmp(line, BACKUP_HEADER_V1) != 0 &&
+                strcmp(line, BACKUP_HEADER_V2) != 0) {
+                free(buf);
+                return -1;
+            }
             header_ok = 1;
         } else if (line[0]) {
             nf = split(line, fields, 10);
@@ -169,6 +224,27 @@ int bs_backup_read(const char *path, BsFav *favs, int *fav_n, int fav_max,
                     qn++;
                     restored++;
                 }
+            } else if (fields[0][0] == 'P' && nf >= 3 && slug_valid(fields[2])) {
+                if (pins && pin_n && pn < pin_max) {
+                    memset(&pins[pn], 0, sizeof(pins[pn]));
+                    copy_str(pins[pn].title_id, sizeof(pins[pn].title_id), fields[1]);
+                    copy_str(pins[pn].slug, sizeof(pins[pn].slug), fields[2]);
+                    if (nf >= 4) copy_str(pins[pn].name, sizeof(pins[pn].name), fields[3]);
+                    if (nf >= 5) copy_str(pins[pn].inst_ver, sizeof(pins[pn].inst_ver), fields[4]);
+                    if (nf >= 6) copy_str(pins[pn].sfo_ver, sizeof(pins[pn].sfo_ver), fields[5]);
+                    pn++;
+                    restored++;
+                }
+            } else if (fields[0][0] == 'M' && nf >= 2 && slug_valid(fields[1])) {
+                if (mods && mod_n && mn < mod_max) {
+                    memset(&mods[mn], 0, sizeof(mods[mn]));
+                    copy_str(mods[mn].slug, sizeof(mods[mn].slug), fields[1]);
+                    if (nf >= 3) copy_str(mods[mn].title_id, sizeof(mods[mn].title_id), fields[2]);
+                    if (nf >= 4) copy_str(mods[mn].name, sizeof(mods[mn].name), fields[3]);
+                    if (nf >= 5) copy_str(mods[mn].version, sizeof(mods[mn].version), fields[4]);
+                    mn++;
+                    restored++;
+                }
             }
         }
         if (!eol) break;
@@ -178,5 +254,14 @@ int bs_backup_read(const char *path, BsFav *favs, int *fav_n, int fav_max,
     if (!header_ok) return -1;
     *fav_n = fn;
     *q_n = qn;
+    if (pin_n) *pin_n = pn;
+    if (mod_n) *mod_n = mn;
     return restored;
+}
+
+int bs_backup_read(const char *path, BsFav *favs, int *fav_n, int fav_max,
+                   BsQueueItem *q, int *q_n, int q_max)
+{
+    return bs_backup_read_full(path, favs, fav_n, fav_max, q, q_n, q_max,
+                               NULL, NULL, 0, NULL, NULL, 0);
 }

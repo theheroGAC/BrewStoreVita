@@ -9,6 +9,7 @@
 
 int bs_update_configured(void);
 int bs_update_check(char *latest, size_t cap);
+const char *bs_update_notes(void);
 int bs_update_install(const char *version, InstallProgressCallback cb,
                       BsProgressFn progress, void *progress_ctx,
                       char *err, size_t errcap);

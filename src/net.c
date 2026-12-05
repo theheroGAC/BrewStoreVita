@@ -147,7 +147,7 @@ void bs_net_abort_all(void)
     g_abort_all = 1;
 }
 
-int bs_net_init(const char *ca_path)
+int bs_net_init_cancel(const char *ca_path, volatile int *cancel)
 {
     FILE *f;
     SceNetInitParam p;
@@ -157,6 +157,10 @@ int bs_net_init(const char *ca_path)
     if (g_ready) {
         pthread_mutex_unlock(&g_init_lock);
         return 0;
+    }
+    if (cancel && *cancel) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -4;
     }
     if (!ca_path) {
         pthread_mutex_unlock(&g_init_lock);
@@ -186,7 +190,7 @@ int bs_net_init(const char *ca_path)
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
-    for (i = 0; i < 50 && !g_abort_all; i++) {
+    for (i = 0; i < 50 && !g_abort_all && (!cancel || !*cancel); i++) {
         int state = 0;
         if (sceNetCtlInetGetState(&state) < 0) break;
         if (state == SCE_NETCTL_STATE_CONNECTED) break;
@@ -196,6 +200,12 @@ int bs_net_init(const char *ca_path)
             disconn_ticks = 0;
         }
         sceKernelDelayThread(100000);
+    }
+    if (g_abort_all || (cancel && *cancel)) {
+        sceNetCtlTerm();
+        sceNetTerm();
+        pthread_mutex_unlock(&g_init_lock);
+        return -4;
     }
     if (ssl_locks_init() != 0) {
         sceNetCtlTerm();
@@ -214,6 +224,11 @@ int bs_net_init(const char *ca_path)
     g_ready = 1;
     pthread_mutex_unlock(&g_init_lock);
     return 0;
+}
+
+int bs_net_init(const char *ca_path)
+{
+    return bs_net_init_cancel(ca_path, NULL);
 }
 
 void bs_net_shutdown(void)
@@ -235,15 +250,15 @@ void bs_net_shutdown(void)
 static int abort_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
                           curl_off_t ultotal, curl_off_t ulnow)
 {
-    (void)clientp;
+    const volatile int *c = (const volatile int *)clientp;
     (void)dltotal;
     (void)dlnow;
     (void)ultotal;
     (void)ulnow;
-    return g_abort_all ? 1 : 0;
+    return (g_abort_all || (c && *c)) ? 1 : 0;
 }
 
-static CURL *easy_new(const char *url, long timeout)
+static CURL *easy_new(const char *url, long timeout, volatile int *cancel)
 {
     CURL *c = curl_easy_init();
     if (!c) return NULL;
@@ -265,7 +280,7 @@ static CURL *easy_new(const char *url, long timeout)
     curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(c, CURLOPT_BUFFERSIZE, 65536L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, abort_xferinfo);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, NULL);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)cancel);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     return c;
 }
@@ -283,16 +298,18 @@ static size_t mem_write(void *ptr, size_t size, size_t nmemb, void *userdata)
     return n;
 }
 
-int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
+int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
+                        long *http_code, volatile int *cancel)
 {
     MemBuf mem;
     CURL *c;
     CURLcode rc;
     struct curl_slist *hdr = NULL;
     if (!bs_net_ready() || !url || !buf || cap < 2) return -1;
+    if (cancel && *cancel) return -3;
     mem.buf = buf; mem.len = 0; mem.cap = cap; mem.over = 0;
     buf[0] = 0;
-    c = easy_new(url, 30L);
+    c = easy_new(url, 30L, cancel);
     if (!c) return -1;
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
@@ -304,10 +321,16 @@ int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
     curl_slist_free_all(hdr);
     curl_easy_cleanup(c);
+    if (cancel && *cancel) return -3;
     if (mem.over) return -2;
     if (rc != CURLE_OK) return -1;
     if (mem.len > (size_t)0x7FFFFFFF) return -2;
     return (int)mem.len;
+}
+
+int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
+{
+    return bs_net_fetch_cancel(url, buf, cap, http_code, NULL);
 }
 
 typedef struct {
@@ -335,8 +358,9 @@ static size_t grow_write(void *ptr, size_t size, size_t nmemb, void *userdata)
     return n;
 }
 
-int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
-                     size_t cap, long *http_code, int timeout_s)
+int bs_net_fetch_mem_cancel(const char *url, unsigned char **out, size_t *len_out,
+                            size_t cap, long *http_code, int timeout_s,
+                            volatile int *cancel)
 {
     GrowBuf mem;
     CURL *c;
@@ -344,9 +368,10 @@ int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
     if (!bs_net_ready() || !url || !out || !len_out || cap == 0) return -1;
     *out = NULL;
     *len_out = 0;
+    if (cancel && *cancel) return -3;
     memset(&mem, 0, sizeof(mem));
     mem.limit = cap;
-    c = easy_new(url, timeout_s > 0 ? timeout_s : 45L);
+    c = easy_new(url, timeout_s > 0 ? timeout_s : 45L, cancel);
     if (!c) return -1;
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, grow_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
@@ -354,6 +379,10 @@ int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
     if (rc == CURLE_OK && http_code)
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
     curl_easy_cleanup(c);
+    if (cancel && *cancel) {
+        free(mem.buf);
+        return -3;
+    }
     if (mem.over) {
         free(mem.buf);
         return -2;
@@ -369,6 +398,12 @@ int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
     *out = mem.buf;
     *len_out = mem.len;
     return 0;
+}
+
+int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
+                     size_t cap, long *http_code, int timeout_s)
+{
+    return bs_net_fetch_mem_cancel(url, out, len_out, cap, http_code, timeout_s, NULL);
 }
 
 #define BS_DL_HARD_CAP (1024LL * 1024LL * 1024LL)
@@ -575,7 +610,7 @@ int bs_net_download(const char *url, const char *part_path,
             g_dl_errno = errno;
             return BS_DL_ERR_OPEN;
         }
-        c = easy_new(url, 1800L);
+        c = easy_new(url, 1800L, NULL);
         if (!c) { fclose(d.f); return BS_DL_ERR_TRANSPORT; }
         curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
         curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https,http");

@@ -481,6 +481,30 @@ int vpk_uninstall(const char *title_id)
     return 0;
 }
 
+int vpk_promoter_delete(const char *title_id)
+{
+    int res;
+    if (!valid_title_id(title_id)) return -1;
+    res = loadScePaf();
+    if (res < 0) return res;
+    res = sceSysmoduleLoadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    if (res < 0) {
+        unloadScePaf();
+        return res;
+    }
+    res = scePromoterUtilityInit();
+    if (res < 0) {
+        sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+        unloadScePaf();
+        return res;
+    }
+    res = scePromoterUtilityDeletePkg(title_id);
+    scePromoterUtilityExit();
+    sceSysmoduleUnloadModuleInternal(SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    unloadScePaf();
+    return res;
+}
+
 int vpk_remove_data(const char *title_id)
 {
     char path[128];

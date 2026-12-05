@@ -3,14 +3,20 @@
 #include <stddef.h>
 
 int bs_net_init(const char *ca_path);
+int bs_net_init_cancel(const char *ca_path, volatile int *cancel);
 void bs_net_shutdown(void);
 int bs_net_ready(void);
 int bs_net_connected(void);
 void bs_net_abort_all(void);
 
 int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code);
+int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
+                        long *http_code, volatile int *cancel);
 int bs_net_fetch_mem(const char *url, unsigned char **out, size_t *len_out,
                      size_t cap, long *http_code, int timeout_s);
+int bs_net_fetch_mem_cancel(const char *url, unsigned char **out, size_t *len_out,
+                            size_t cap, long *http_code, int timeout_s,
+                            volatile int *cancel);
 
 typedef int (*BsProgressFn)(void *ctx, long long done, long long total);
 
