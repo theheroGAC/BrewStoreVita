@@ -17,6 +17,8 @@
 #define FB_H 544
 #define FB_MEM_SIZE (2 * 1024 * 1024)
 
+__attribute__((used)) unsigned int sceUserMainThreadStackSize = 0x80000;
+
 #define COL_BG     0xFF18120E
 #define COL_CARD   0xFF2E2318
 #define COL_BORDER 0xFF4A3A2C
@@ -217,6 +219,8 @@ int main(void)
     char side[300];
     void *base = NULL;
     int rc;
+
+    (void)*(volatile const unsigned int *)&sceUserMainThreadStackSize;
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_DIGITAL);
     g_fb_uid = sceKernelAllocMemBlock("upd_fb", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,

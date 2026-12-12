@@ -58,6 +58,8 @@
 #define HDR_H 56.0f
 #define FOOT_H 30.0f
 
+__attribute__((used)) unsigned int sceUserMainThreadStackSize = 0x100000;
+
 enum {
     SCR_HOME = 0,
     SCR_LIST,
@@ -120,6 +122,16 @@ static int g_update_checked;
 static int g_just_updated;
 static int g_ui_cancelled;
 static int g_search_online;
+static int g_diag_open;
+static BsNetDiag g_diag;
+static long long g_ext_free[2] = {-1, -1};
+static long long g_confirm_app_sz = -1;
+static long long g_confirm_data_sz = -1;
+static int g_confirm_sz_cap;
+static char g_search_hist[8][64];
+static int g_search_hist_n;
+static int g_search_pick;
+static int g_search_pick_sel;
 static SceUID g_upd_chk_tid = -1;
 static volatile int g_upd_chk_state;
 static volatile int g_upd_chk_rc;
@@ -411,9 +423,11 @@ static const char *free_space_label(void);
 static void refresh_rows_view(void);
 static void queue_start_next(void);
 static void updates_build_lines(void);
+static void pin_picker_build(void);
 static void home_badges_refresh(void);
 static int row_is_new(const BsRow *r);
 static void draw_current(void);
+static void bg_poll_progress(void);
 static void bg_poll(void);
 
 static void touch_poll(void)
@@ -1009,7 +1023,7 @@ static void ui_wait_modal_frame(const char *what, const char *sub,
     } else {
         g_exit_hold = g_now;
     }
-    bg_poll();
+    bg_poll_progress();
     icons_tick();
     ui_tick();
     vita2d_start_drawing();
@@ -1128,6 +1142,7 @@ static int ui_fetch_worker(SceSize args, void *argp)
                                  &g_uf_code, &g_uf_cancel);
     __sync_synchronize();
     g_uf_done = 1;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -2415,6 +2430,7 @@ static int load_list_page(void)
                 bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
                                     g_pins, g_pin_n, g_upd);
                 updates_build_lines();
+                if (g_pin_pick) pin_picker_build();
                 home_badges_refresh();
             } else if (!stamp_is_today(g_index_stamp)) {
                 home_badges_refresh();
@@ -2708,11 +2724,13 @@ static void install_log(const char *fmt, ...)
 {
     FILE *f = fopen("ux0:pkgs/install.log", "a");
     va_list ap;
-    if (!f) return;
+    char line[256];
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    fputc('\n', f);
+    bs_log_write("INSTALL", "%s", line);
+    if (!f) return;
+    fprintf(f, "%s\n", line);
     fclose(f);
 }
 
@@ -3066,6 +3084,117 @@ static int install_data_zip(const char *path, const char *label)
     return 0;
 }
 
+static int copy_pkg_file(const char *src, const char *dst);
+
+static void psp_mkdirs(void)
+{
+    mkdir("ux0:pspemu", 0777);
+    sceIoMkdir("ux0:pspemu", 0777);
+    mkdir("ux0:pspemu/PSP", 0777);
+    sceIoMkdir("ux0:pspemu/PSP", 0777);
+    mkdir(BS_PSP_GAME_DIR, 0777);
+    sceIoMkdir(BS_PSP_GAME_DIR, 0777);
+}
+
+static void psp_folder_name(const char *path, char *out, size_t cap)
+{
+    const char *base = strrchr(path, '/');
+    size_t i, n = 0;
+    base = base ? base + 1 : path;
+    for (i = 0; base[i] && n + 1 < cap; i++) {
+        char c = base[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+            out[n++] = c;
+        else if (c == ' ')
+            out[n++] = '_';
+    }
+    out[n] = 0;
+    if (n > 4 && (strcasecmp(out + n - 4, ".pbp") == 0 ||
+                  strcasecmp(out + n - 4, ".zip") == 0))
+        out[n - 4] = 0;
+    if (!out[0]) snprintf(out, cap, "PSPGAME");
+}
+
+static int psp_install_pbp(const char *path, const char *label)
+{
+    char folder[96], dir[300], dst[340];
+    struct stat st;
+    long long freeb;
+    if (stat(path, &st) != 0) {
+        set_msg("PSP file not found.");
+        return -1;
+    }
+    freeb = bs_free_space("ux0:");
+    if (freeb >= 0 && freeb < (long long)st.st_size + 8LL * 1024 * 1024) {
+        char nb[48], fb[48];
+        bs_format_size((long long)st.st_size, nb, sizeof(nb));
+        bs_format_size(freeb, fb, sizeof(fb));
+        set_msg("Not enough space for PSP game: need %s, %s free.", nb, fb);
+        toast("Storage full", nb);
+        return -1;
+    }
+    psp_folder_name(path, folder, sizeof(folder));
+    psp_mkdirs();
+    snprintf(dir, sizeof(dir), "%s/%s", BS_PSP_GAME_DIR, folder);
+    mkdir(dir, 0777);
+    sceIoMkdir(dir, 0777);
+    snprintf(dst, sizeof(dst), "%s/EBOOT.PBP", dir);
+    frame_loading("Installing PSP game");
+    if (copy_pkg_file(path, dst) != 0) {
+        set_msg("PSP install failed while copying to %s.", dir);
+        toast("PSP install failed", label);
+        bs_log_write("PSP", "copy failed %s -> %s", path, dst);
+        return -1;
+    }
+    bs_log_write("PSP", "installed %s -> %s", path, dst);
+    toast("PSP game installed", folder);
+    set_msg("Installed in %s. Open it from Adrenaline or ePSP.", dir);
+    return 0;
+}
+
+static int psp_install_zip(const char *path, const char *label)
+{
+    char pdir[256], folder[96], target[340];
+    int single = 0, rc;
+    long long need = 0, freeb;
+    DataExtract d;
+    rc = zip_has_pbp(path, pdir, sizeof(pdir), &single);
+    if (rc <= 0) return 0;
+    zip_uncompressed_size(path, &need);
+    freeb = bs_free_space("ux0:");
+    if (freeb >= 0 && freeb < need + 8LL * 1024 * 1024) {
+        char nb[48], fb[48];
+        bs_format_size(need, nb, sizeof(nb));
+        bs_format_size(freeb, fb, sizeof(fb));
+        set_msg("Not enough space for PSP game: need %s, %s free.", nb, fb);
+        toast("Storage full", nb);
+        return -1;
+    }
+    psp_mkdirs();
+    if (!pdir[0]) {
+        psp_folder_name(path, folder, sizeof(folder));
+        snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
+        mkdir(target, 0777);
+        sceIoMkdir(target, 0777);
+    } else {
+        snprintf(target, sizeof(target), "%s", BS_PSP_GAME_DIR);
+    }
+    d.n = 0;
+    frame_loading("Installing PSP game");
+    rc = zip_extract(path, target, data_extract_cb, &d);
+    if (rc != 0) {
+        set_msg("PSP extraction failed (%d).", rc);
+        toast("PSP install failed", label);
+        bs_log_write("PSP", "zip extract rc=%d %s", rc, path);
+        return -1;
+    }
+    bs_log_write("PSP", "zip installed %s -> %s", path, target);
+    toast("PSP game installed", label);
+    set_msg("PSP game extracted to %s.", target);
+    return 1;
+}
+
 static int dl_progress(void *ctx, long long done, long long total)
 {
     DlUi *u = ctx;
@@ -3190,6 +3319,7 @@ static int bg_worker(SceSize args, void *argp)
     if (j->rc == BS_DL_OK) j->state = DS_DONE;
     else if (j->pause_req) j->state = DS_PAUSED;
     else j->state = DS_FAILED;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -3417,8 +3547,11 @@ static int download_one(const BsDetail *det, const char *forced_name, int ask)
             pend_inst_set(finalp, g_slug, det->version, det->name);
             set_msg("Installing downloaded package...");
             install_pkg_file(finalp, fname, &keep, 1);
+        } else if (path_ext_is(finalp, ".pbp")) {
+            psp_install_pbp(finalp, fname);
         } else if (path_ext_is(finalp, ".zip")) {
-            data_prompt_open(finalp, fname);
+            if (psp_install_zip(finalp, fname) == 0)
+                data_prompt_open(finalp, fname);
         } else {
             set_msg("Saved to %s · use Packages to install.", finalp);
         }
@@ -3651,11 +3784,15 @@ static void bg_finish(void)
             pend_inst_set(j->finalp, j->slug, j->det.version, j->det.name);
             set_msg("Installing downloaded package...");
             install_pkg_file(j->finalp, j->file, &keep, 0);
+        } else if (path_ext_is(j->finalp, ".pbp")) {
+            psp_install_pbp(j->finalp, j->file);
         } else if (path_ext_is(j->finalp, ".zip")) {
-            data_prompt_open(j->finalp, j->file);
-            if (g_data_prompt) {
-                g_data_pending_queue = (j->kind == DLK_QUEUE && g_queue_running) ? 1 : 0;
-                return;
+            if (psp_install_zip(j->finalp, j->file) == 0) {
+                data_prompt_open(j->finalp, j->file);
+                if (g_data_prompt) {
+                    g_data_pending_queue = (j->kind == DLK_QUEUE && g_queue_running) ? 1 : 0;
+                    return;
+                }
             }
         } else {
             set_msg("Saved to %s · use Packages to install.", j->finalp);
@@ -3665,12 +3802,12 @@ static void bg_finish(void)
     if (g_queue_running) queue_start_next();
 }
 
-static void bg_poll(void)
+static void bg_poll_progress(void)
 {
     BgDl *j = &g_bg;
 
-    if (!j->active) return;
-    if (j->state == DS_RUNNING) {
+    if (!j->active || j->state != DS_RUNNING) return;
+    {
         double now = g_now;
         int done = j->done;
         if (now - j->last_t > 0.35) {
@@ -3682,6 +3819,16 @@ static void bg_poll(void)
             j->last_t = now;
             j->last_done = done;
         }
+    }
+}
+
+static void bg_poll(void)
+{
+    BgDl *j = &g_bg;
+
+    if (!j->active) return;
+    if (j->state == DS_RUNNING) {
+        bg_poll_progress();
         return;
     }
     if (j->thread >= 0) {
@@ -3794,6 +3941,7 @@ static void updates_build_lines(void)
                 else if (cls == BS_CLS_UNKNOWN_VER) { want = 1; label = "Incomparable version"; }
             } else {
                 if (cls == BS_CLS_UPTODATE) { want = 1; label = "Up to date"; }
+                else if (cls == BS_CLS_IGNORED) { want = 1; label = "Ignored updates"; }
                 else if (cls == BS_CLS_NEWER) { want = 1; label = "Newer local version"; }
                 else if (cls == BS_CLS_NOT_IN_INDEX) { want = 1; label = "Not in catalog"; }
                 else if (cls == BS_CLS_NO_VER) { want = 1; label = "No version"; }
@@ -4023,6 +4171,7 @@ static int auto_sync_worker(SceSize args, void *argp)
             g_sync_complete = 0;
     __sync_synchronize();
     g_sync_state = 2;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -4081,6 +4230,7 @@ static void auto_sync_poll(void)
         bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
                             g_pins, g_pin_n, g_upd);
         updates_build_lines();
+        if (g_pin_pick) pin_picker_build();
         home_badges_refresh();
         snprintf(b, sizeof(b), "%d apps", g_index_n);
         toast("Catalog ready", b);
@@ -4098,6 +4248,7 @@ static void auto_sync_poll(void)
             bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
                                 g_pins, g_pin_n, g_upd);
             updates_build_lines();
+            if (g_pin_pick) pin_picker_build();
             home_badges_refresh();
             toast("Catalog updated", "Latest apps merged");
         }
@@ -4141,6 +4292,7 @@ static int catalog_probe_worker(SceSize args, void *argp)
     g_probe_n = n > 0 ? n : 0;
     __sync_synchronize();
     g_probe_state = 2;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -4175,6 +4327,7 @@ static void catalog_probe_poll(void)
                 bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
                                     g_pins, g_pin_n, g_upd);
                 updates_build_lines();
+                if (g_pin_pick) pin_picker_build();
                 home_badges_refresh();
                 if (g_screen == SCR_LIST && g_list_local && !g_list_favs)
                     local_build_page();
@@ -4263,6 +4416,7 @@ static int boot_worker(SceSize args, void *argp)
     g_boot_prog = 1.0f;
     __sync_synchronize();
     g_boot_state = g_boot_cancel ? 3 : 2;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -5315,6 +5469,12 @@ static void draw_updates(void)
             }
             ui_text_clip(40, ry + 37, 640, 9.5f, C_FAINT, meta);
             ui_text_right(922, ry + 25, 9.5f, C_MUTED, a->title_id);
+            if (g_upd_tab < 2 && r->row >= 0) {
+                int ign = (r->cls == BS_CLS_IGNORED);
+                const char *il = ign ? "Unignore" : "Ignore";
+                float iw = ui_pill_width(18.0f, il);
+                ui_pill(840.0f - iw, ry + 12.0f, 18.0f, C_BG, ign ? C_GOLD : C_MUTED, il);
+            }
         } else {
             BsRow *row = &g_index[l->row];
             char ver[40];
@@ -5632,6 +5792,8 @@ static void draw_pkgs(void)
         ui_text_clip_bold(82, ry + 24, 620, 13.0f, C_INK, p->title[0] ? p->title : p->name);
         if (p->kind == 2) {
             ui_pill(922 - ui_pill_width(18, "DATA ZIP"), ry + 18, 18, C_BG, C_VIOLET, "DATA ZIP");
+        } else if (p->kind == 3) {
+            ui_pill(922 - ui_pill_width(18, "PSP PBP"), ry + 18, 18, C_BG, C_CYAN, "PSP PBP");
         } else if (p->title_id[0]) {
             ui_text_right(922, ry + 25, 9.5f, C_MUTED, p->title_id);
         }
@@ -5813,11 +5975,22 @@ static void draw_confirm(void)
         ui_text_clip(x + 26, y + 88, w - 52, 10.0f, C_FAINT,
                      "Removes every VPK in ux0:pkgs.");
     else if (g_confirm_app) {
-        char db[96];
+        char db[160], sa[40], sd[40];
+        sa[0] = 0;
+        sd[0] = 0;
+        if (g_confirm_app_sz >= 0) {
+            bs_format_size(g_confirm_app_sz, sa, sizeof(sa));
+        }
+        if (g_confirm_data_sz >= 0) {
+            bs_format_size(g_confirm_data_sz, sd, sizeof(sd));
+        }
         if (g_confirm_wipe)
-            snprintf(db, sizeof(db), "%s · ux0:data/%s exists", g_confirm_tid, g_confirm_tid);
+            snprintf(db, sizeof(db), "%s · App %s%s · Data %s%s", g_confirm_tid,
+                     sa[0] ? sa : "?", g_confirm_sz_cap ? "+" : "",
+                     sd[0] ? sd : "?", g_confirm_sz_cap ? "+" : "");
         else
-            snprintf(db, sizeof(db), "%s", g_confirm_tid);
+            snprintf(db, sizeof(db), "%s · App %s%s", g_confirm_tid,
+                     sa[0] ? sa : "?", g_confirm_sz_cap ? "+" : "");
         ui_text_clip(x + 26, y + 88, w - 52, 10.0f, C_FAINT, db);
     }
     n = confirm_hints(items);
@@ -6126,7 +6299,98 @@ static const char *queue_power_text(int mode)
     return "Stay awake";
 }
 
-#define BS_SETTINGS_COUNT 11
+static void ext_storage_refresh(void)
+{
+    g_ext_free[0] = bs_free_space("uma0:");
+    g_ext_free[1] = bs_free_space("imc0:");
+}
+
+static void diag_run(void)
+{
+    memset(&g_diag, 0, sizeof(g_diag));
+    g_diag.curl_rc = -1;
+    if (net_ensure() != 0) {
+        snprintf(g_diag.err, sizeof(g_diag.err), "Network could not be initialised");
+        bs_log_write("DIAG", "net_ensure failed");
+        g_diag_open = 1;
+        return;
+    }
+    frame_loading("Testing network");
+    bs_net_diag(BS_STORE_HOST "/", &g_diag);
+    g_diag_open = 1;
+}
+
+static void diag_row(float x, float y, float w, const char *k, const char *v,
+                     unsigned int col)
+{
+    ui_text(x + 26, y, 10.5f, C_FAINT, k);
+    ui_text_clip(x + 190, y, w - 216, 10.5f, col, v);
+}
+
+static void draw_diag_modal(void)
+{
+    float x = 130.0f, y = 80.0f, w = 700.0f, h = 380.0f;
+    float ry = y + 82.0f;
+    char b[200];
+    ui_rect(0, 0, UI_W, UI_H, 0x99000000);
+    ui_shadow(x, y, w, h, 16.0f, 0x88000000);
+    ui_round_rect(x, y, w, h, 16.0f, 0xFF282034);
+    ui_text_bold(x + 26, y + 40, 16.0f, C_INK, "Network & SSL diagnostics");
+    ui_round_rect(x + 26, y + 52, w - 52, 1.0f, 0.5f, C_LINE);
+    diag_row(x, ry, w, "Network stack", g_diag.net_ready ? "Ready" : "Not initialised",
+             g_diag.net_ready ? C_GOOD : C_HOT);
+    ry += 28.0f;
+    if (g_diag.wifi_connected)
+        snprintf(b, sizeof(b), "%s · signal %d%%", g_diag.ssid[0] ? g_diag.ssid : "(hidden)",
+                 g_diag.rssi_pct);
+    else
+        snprintf(b, sizeof(b), "Not connected");
+    diag_row(x, ry, w, "Wi-Fi", b, g_diag.wifi_connected ? C_GOOD : C_HOT);
+    ry += 28.0f;
+    snprintf(b, sizeof(b), "%s · DNS %s", g_diag.ip[0] ? g_diag.ip : "-",
+             g_diag.dns[0] ? g_diag.dns : "-");
+    diag_row(x, ry, w, "IP address", b, C_INK);
+    ry += 28.0f;
+    if (g_diag.ca_present)
+        snprintf(b, sizeof(b), "cacert.pem found · %ld KB", (g_diag.ca_bytes + 1023) / 1024);
+    else
+        snprintf(b, sizeof(b), "cacert.pem missing");
+    diag_row(x, ry, w, "Certificates", b, g_diag.ca_present ? C_GOOD : C_HOT);
+    ry += 28.0f;
+    if (g_diag.curl_rc < 0)
+        snprintf(b, sizeof(b), "Not run");
+    else if (g_diag.curl_rc == 0)
+        snprintf(b, sizeof(b), "HTTP %ld", g_diag.http_code);
+    else
+        snprintf(b, sizeof(b), "curl error %d · %s", g_diag.curl_rc, g_diag.err);
+    diag_row(x, ry, w, "Brewology HTTPS", b,
+             (g_diag.curl_rc == 0 && g_diag.http_code < 400) ? C_GOOD : C_HOT);
+    ry += 28.0f;
+    if (g_diag.curl_rc == 0)
+        snprintf(b, sizeof(b), "Total %d ms · TLS ready at %d ms", g_diag.total_ms, g_diag.ssl_ms);
+    else
+        snprintf(b, sizeof(b), "-");
+    diag_row(x, ry, w, "Latency", b, C_INK);
+    ry += 28.0f;
+    if (g_diag.err[0] && g_diag.curl_rc < 0)
+        diag_row(x, ry, w, "Problem", g_diag.err, C_HOT);
+    ry += 28.0f;
+    diag_row(x, ry, w, "Log file", BS_LOG_PATH, C_MUTED);
+    ui_button_hint(x + 26, y + h - 44, UI_BTN_CIRCLE, "Close", C_HOT);
+}
+
+static void handle_diag_modal(void)
+{
+    if (g_touch_tap) {
+        touch_consume();
+        g_diag_open = 0;
+        return;
+    }
+    if (pressed(SCE_CTRL_CIRCLE) || pressed(SCE_CTRL_CROSS))
+        g_diag_open = 0;
+}
+
+#define BS_SETTINGS_COUNT 13
 
 static void draw_settings(void)
 {
@@ -6141,7 +6405,9 @@ static void draw_settings(void)
         "Screenshots",
         "Packages",
         "Export backup & modlist",
-        "Restore backup & modlist"
+        "Restore backup & modlist",
+        "Network & SSL test",
+        "External storage"
     };
     static const char *const subs[5] = {
         "Starting order for catalog lists",
@@ -6198,6 +6464,22 @@ static void draw_settings(void)
             else
                 snprintf(right, sizeof(right), "Empty");
             snprintf(note, sizeof(note), "%d files · %s", g_storage_files[si], STORAGE_PATHS[si]);
+        } else if (idx >= 11) {
+            tag = "TOOLS";
+            tag_col = C_VIOLET;
+            rcol = C_CYAN;
+            if (idx == 11) {
+                snprintf(note, sizeof(note), "Checks Wi-Fi, certificates and the Brewology HTTPS connection");
+                snprintf(right, sizeof(right), "Run test");
+            } else {
+                char ea[24], eb[24];
+                if (g_ext_free[0] >= 0) bs_format_size(g_ext_free[0], ea, sizeof(ea));
+                else snprintf(ea, sizeof(ea), "-");
+                if (g_ext_free[1] >= 0) bs_format_size(g_ext_free[1], eb, sizeof(eb));
+                else snprintf(eb, sizeof(eb), "-");
+                snprintf(note, sizeof(note), "Free space on uma0: and imc0: when present");
+                snprintf(right, sizeof(right), "uma0 %s · imc0 %s", ea, eb);
+            }
         } else {
             tag = "BACKUP";
             tag_col = C_GOOD;
@@ -6292,7 +6574,11 @@ static void settings_activate(int idx)
     if (idx < 5) settings_change(idx);
     else if (idx < 9) storage_prompt(idx - 4);
     else if (idx == 9) backup_export_all();
-    else {
+    else if (idx == 11) diag_run();
+    else if (idx == 12) {
+        ext_storage_refresh();
+        toast("External storage", "Refreshed");
+    } else {
         struct stat st;
         if (g_bg.active || g_queue_running)
             set_msg("Wait for downloads to finish before restoring.");
@@ -6350,6 +6636,7 @@ static void open_settings(void)
     g_set_sel = 0;
     g_set_top = 0;
     storage_measure_all();
+    ext_storage_refresh();
     snprintf(g_crumb, sizeof(g_crumb), "Settings");
     snprintf(g_hint, sizeof(g_hint), "X Change or run   O Back");
     g_screen = SCR_SETTINGS;
@@ -6414,6 +6701,163 @@ static void handle_sleep_modal(void)
     }
 }
 
+static void search_ime_open(void)
+{
+    if (bs_ime_open("Search the catalog", g_query) == 0) {
+        g_ime_mode = 0;
+        g_ime_on = 1;
+        g_ime_buf[0] = 0;
+    } else set_msg("Keyboard unavailable.");
+}
+
+static void search_hist_load(void)
+{
+    char *buf, *p;
+    g_search_hist_n = 0;
+    buf = bs_read_file(BS_SEARCHES_PATH, 4096, NULL);
+    if (!buf) return;
+    p = buf;
+    while (*p && g_search_hist_n < 8) {
+        char *eol = strchr(p, '\n');
+        size_t n;
+        if (eol) *eol = 0;
+        n = strlen(p);
+        while (n > 0 && (p[n - 1] == '\r' || p[n - 1] == ' ')) p[--n] = 0;
+        if (p[0]) copy_str(g_search_hist[g_search_hist_n++], sizeof(g_search_hist[0]), p);
+        if (!eol) break;
+        p = eol + 1;
+    }
+    free(buf);
+}
+
+static void search_hist_save(void)
+{
+    char buf[8 * 66];
+    size_t len = 0;
+    int i;
+    buf[0] = 0;
+    for (i = 0; i < g_search_hist_n; i++)
+        len += (size_t)snprintf(buf + len, sizeof(buf) - len, "%s\n", g_search_hist[i]);
+    bs_atomic_write(BS_SEARCHES_PATH, buf, len);
+}
+
+static void search_hist_add(const char *q)
+{
+    char t[64];
+    size_t n;
+    int i, k;
+    copy_str(t, sizeof(t), q);
+    n = strlen(t);
+    while (n > 0 && (t[n - 1] == ' ' || t[n - 1] == '\t')) t[--n] = 0;
+    if (!t[0]) return;
+    search_hist_load();
+    for (i = 0; i < g_search_hist_n; i++)
+        if (strcasecmp(g_search_hist[i], t) == 0) break;
+    if (i == g_search_hist_n) {
+        if (g_search_hist_n < 8) g_search_hist_n++;
+        i = g_search_hist_n - 1;
+    }
+    for (k = i; k > 0; k--)
+        memcpy(g_search_hist[k], g_search_hist[k - 1], sizeof(g_search_hist[0]));
+    memcpy(g_search_hist[0], t, sizeof(g_search_hist[0]));
+    search_hist_save();
+}
+
+static void search_begin(void)
+{
+    search_hist_load();
+    if (g_search_hist_n > 0) {
+        g_search_pick = 1;
+        g_search_pick_sel = 0;
+        return;
+    }
+    search_ime_open();
+}
+
+static void search_pick_geom(float *x, float *y, float *w, float *h)
+{
+    *w = 460.0f;
+    *h = 130.0f + (float)(g_search_hist_n + 1) * 38.0f;
+    *x = (UI_W - *w) * 0.5f;
+    *y = (UI_H - *h) * 0.5f;
+}
+
+static int search_pick_hints(TouchHint *out)
+{
+    out[0] = (TouchHint){"X", "Select", C_ACCENT, 12.0f, SCE_CTRL_CROSS};
+    out[1] = (TouchHint){"SQR", "Clear history", C_GOLD, 12.0f, SCE_CTRL_SQUARE};
+    out[2] = (TouchHint){"O", "Close", C_HOT, 0.0f, SCE_CTRL_CIRCLE};
+    return 3;
+}
+
+static void draw_search_pick(void)
+{
+    float x, y, w, h;
+    int i;
+    TouchHint items[3];
+    search_pick_geom(&x, &y, &w, &h);
+    ui_rect(0, 0, UI_W, UI_H, 0x99000000);
+    ui_shadow(x, y, w, h, 16.0f, 0x88000000);
+    ui_round_rect(x, y, w, h, 16.0f, 0xFF282034);
+    ui_text_bold(x + 26, y + 38, 16.0f, C_INK, "Search");
+    ui_text(x + 26, y + 56, 10.0f, C_MUTED, "Recent searches");
+    for (i = 0; i <= g_search_hist_n; i++) {
+        float ry = y + 66.0f + i * 38.0f;
+        int sel = (i == g_search_pick_sel);
+        ui_round_rect(x + 20, ry, w - 40, 34, 9.0f, sel ? C_CARD_HI : C_CARD);
+        if (sel) ui_round_border(x + 20, ry, w - 40, 34, 9.0f, 1.3f, C_ACCENT, C_CARD_HI);
+        ui_text_clip_bold(x + 36, ry + 22, w - 72, 12.0f, i == 0 ? C_ACCENT : C_INK,
+                          i == 0 ? "New search..." : g_search_hist[i - 1]);
+    }
+    search_pick_hints(items);
+    hints_draw(x + 26.0f, y + h - 40.0f, items, 3);
+}
+
+static void handle_search_pick(void)
+{
+    float x, y, w, h;
+    int i;
+    TouchHint items[3];
+    unsigned int vbtn;
+    search_pick_geom(&x, &y, &w, &h);
+    search_pick_hints(items);
+    vbtn = hints_hit_row(x + 26.0f, y + h - 46.0f, 34.0f, items, 3);
+    if (!vbtn && g_touch_tap) {
+        for (i = 0; i <= g_search_hist_n; i++) {
+            if (touch_in(x + 20.0f, y + 66.0f + i * 38.0f, w - 40.0f, 34.0f)) {
+                g_search_pick_sel = i;
+                touch_consume();
+                vbtn = SCE_CTRL_CROSS;
+                break;
+            }
+        }
+        if (!vbtn && !touch_in(x, y, w, h)) {
+            touch_consume();
+            vbtn = SCE_CTRL_CIRCLE;
+        }
+    }
+    if (pressed(SCE_CTRL_UP) && g_search_pick_sel > 0) g_search_pick_sel--;
+    if (pressed(SCE_CTRL_DOWN) && g_search_pick_sel < g_search_hist_n) g_search_pick_sel++;
+    if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) {
+        g_search_pick = 0;
+        if (g_search_pick_sel == 0) {
+            search_ime_open();
+        } else {
+            char q[64];
+            copy_str(q, sizeof(q), g_search_hist[g_search_pick_sel - 1]);
+            search_hist_add(q);
+            open_search(q);
+        }
+    } else if (pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE) {
+        remove(BS_SEARCHES_PATH);
+        g_search_hist_n = 0;
+        g_search_pick = 0;
+        toast("Search history", "Cleared");
+    } else if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
+        g_search_pick = 0;
+    }
+}
+
 static void draw_current(void)
 {
     switch (g_screen) {
@@ -6433,6 +6877,8 @@ static void draw_current(void)
     if (g_pkg_prompt) draw_pkg_prompt();
     if (g_data_prompt) draw_data_prompt();
     if (g_confirm) draw_confirm();
+    if (g_search_pick) draw_search_pick();
+    if (g_diag_open) draw_diag_modal();
     if (g_update_popup) draw_update_popup();
     if (g_sleep_countdown) draw_sleep_modal();
     draw_toast();
@@ -6461,7 +6907,8 @@ static void open_queue(void)
 static void open_help(void)
 {
     g_help = 1;
-    if (bs_update_configured() && !g_update_state) {
+    if (bs_update_configured() && !g_update_state &&
+        g_upd_chk_tid < 0 && g_upd_chk_state == 0) {
         int urc = 0;
         if (net_ensure() == 0)
             urc = bs_update_check(g_update_ver, sizeof(g_update_ver));
@@ -6515,11 +6962,7 @@ static void home_activate(int idx)
         open_updates();
         break;
     case HK_SEARCH:
-        if (bs_ime_open("Search the catalog", g_query) == 0) {
-            g_ime_mode = 0;
-            g_ime_on = 1;
-            g_ime_buf[0] = 0;
-        } else set_msg("Keyboard unavailable.");
+        search_begin();
         break;
     case HK_FAVS:
         g_cat = CAT_SEARCH;
@@ -6768,11 +7211,7 @@ static void handle_list(void)
         queue_toggle_row(&g_rows[g_list_sel]);
     }
     if (pressed(SCE_CTRL_START) || vbtn == SCE_CTRL_START) {
-        if (bs_ime_open("Search the catalog", g_query) == 0) {
-            g_ime_mode = 0;
-            g_ime_on = 1;
-            g_ime_buf[0] = 0;
-        } else set_msg("Keyboard unavailable.");
+        search_begin();
     }
     if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) open_selected_from_list();
     if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
@@ -7267,6 +7706,52 @@ static void upd_action(void)
     }
 }
 
+static int upd_sel_is_linked(void)
+{
+    UpdLine *l;
+    if (g_upd_sel < 0 || g_upd_sel >= g_upd_n) return 0;
+    l = &g_upd_lines[g_upd_sel];
+    return l->kind == 1 && g_upd[l->inst].row >= 0;
+}
+
+static void upd_toggle_ignore(void)
+{
+    UpdLine *l;
+    BsUpdResult *r;
+    BsInstalledApp *a;
+    const BsPin *p;
+    int want, old_sel, old_top;
+    if (!upd_sel_is_linked()) {
+        set_msg("Link this app to the catalog first (X).");
+        return;
+    }
+    l = &g_upd_lines[g_upd_sel];
+    a = &g_inst[l->inst];
+    r = &g_upd[l->inst];
+    p = bs_pins_find(g_pins, g_pin_n, a->title_id);
+    want = (p && p->ignored) ? 0 : 1;
+    if (bs_pins_set_ignored(g_pins, &g_pin_n, BS_PINS_MAX, a->title_id,
+                            g_index[r->row].slug, g_index[r->row].name, want) != 0) {
+        set_msg("Could not store the ignore flag.");
+        return;
+    }
+    bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
+    old_sel = g_upd_sel;
+    old_top = g_upd_top;
+    bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n, g_pins, g_pin_n, g_upd);
+    updates_build_lines();
+    if (g_upd_n > 0) {
+        g_upd_sel = old_sel < g_upd_n ? old_sel : g_upd_n - 1;
+        while (g_upd_sel > 0 && g_upd_lines[g_upd_sel].kind == 0) g_upd_sel--;
+        while (g_upd_sel + 1 < g_upd_n && g_upd_lines[g_upd_sel].kind == 0) g_upd_sel++;
+        g_upd_top = old_top;
+        if (g_upd_top > g_upd_sel) g_upd_top = g_upd_sel;
+        if (g_upd_top < 0) g_upd_top = 0;
+    }
+    home_badges_refresh();
+    toast(want ? "Update ignored" : "Update restored", a->title[0] ? a->title : a->dir_name);
+}
+
 static void handle_updates(void)
 {
     TouchHint items[8];
@@ -7342,6 +7827,15 @@ static void handle_updates(void)
             if (idx >= g_upd_n) break;
             if (g_upd_lines[idx].kind != 0 && touch_in(24.0f, ry, 912.0f, 42.0f)) {
                 g_upd_sel = idx;
+                if (g_upd_tab < 2 && upd_sel_is_linked()) {
+                    int ign = (g_upd[g_upd_lines[idx].inst].cls == BS_CLS_IGNORED);
+                    float iw = ui_pill_width(18.0f, ign ? "Unignore" : "Ignore");
+                    if (touch_in(840.0f - iw - 6.0f, ry, iw + 12.0f, 42.0f)) {
+                        touch_consume();
+                        upd_toggle_ignore();
+                        return;
+                    }
+                }
                 touch_consume();
                 upd_action();
                 return;
@@ -7356,8 +7850,10 @@ static void handle_updates(void)
         g_upd_tab--;
         updates_build_lines();
     }
-    if ((pressed(SCE_CTRL_RIGHT) || pressed(SCE_CTRL_RTRIGGER) ||
-         vbtn == SCE_CTRL_RTRIGGER) && g_upd_tab < 2) {
+    if (pressed(SCE_CTRL_RIGHT) && g_upd_tab < 2 && upd_sel_is_linked()) {
+        upd_toggle_ignore();
+    } else if ((pressed(SCE_CTRL_RIGHT) || pressed(SCE_CTRL_RTRIGGER) ||
+                vbtn == SCE_CTRL_RTRIGGER) && g_upd_tab < 2) {
         g_upd_tab++;
         updates_build_lines();
     }
@@ -7375,9 +7871,14 @@ static void handle_updates(void)
                 snprintf(g_confirm_appname, sizeof(g_confirm_appname), "%s",
                          a->title[0] ? a->title : a->dir_name);
                 {
-                    char dp[128];
+                    char dp[128], ap[128];
+                    int c1 = 0, c2 = 0;
                     snprintf(dp, sizeof(dp), "ux0:data/%s", a->title_id);
+                    snprintf(ap, sizeof(ap), "ux0:app/%s", a->title_id);
                     g_confirm_wipe = bs_dir_exists(dp);
+                    g_confirm_app_sz = bs_dir_size_bounded(ap, 4096, &c1);
+                    g_confirm_data_sz = g_confirm_wipe ? bs_dir_size_bounded(dp, 4096, &c2) : -1;
+                    g_confirm_sz_cap = c1 || c2;
                 }
                 g_confirm_app = 1;
                 g_confirm = 1;
@@ -7629,7 +8130,12 @@ static void pkg_install(void)
     snprintf(path, sizeof(path), "%s/%s", BS_PACKAGES_DIR, g_pkgs[g_pkg_sel].name);
     snprintf(name, sizeof(name), "%s", g_pkgs[g_pkg_sel].name);
     if (g_pkgs[g_pkg_sel].kind == 2) {
-        data_prompt_open(path, name);
+        if (psp_install_zip(path, name) == 0)
+            data_prompt_open(path, name);
+        return;
+    }
+    if (g_pkgs[g_pkg_sel].kind == 3) {
+        psp_install_pbp(path, name);
         return;
     }
     (void)install_request(path, name, 1, 1);
@@ -7994,6 +8500,24 @@ static void self_update_install(void)
     snprintf(g_install_msg, sizeof(g_install_msg), "Downloading update...");
     g_install_err[0] = 0;
     g_install_stage = 5;
+    if (g_bg.active) {
+        if (g_bg.thread >= 0) {
+            g_bg.pause_req = 1;
+            sceKernelWaitThreadEnd(g_bg.thread, NULL, NULL);
+            sceKernelDeleteThread(g_bg.thread);
+            g_bg.thread = -1;
+        }
+        if (g_bg.kind == DLK_QUEUE) {
+            int qi;
+            for (qi = 0; qi < g_queue_n; qi++) {
+                if (g_queue[qi].state == Q_ACTIVE) g_queue[qi].state = Q_INTERRUPTED;
+            }
+            bs_queue_save(BS_QUEUE_PATH, g_queue, g_queue_n);
+        }
+        g_bg.active = 0;
+        g_bg.state = DS_IDLE;
+        g_queue_running = 0;
+    }
     rc = bs_update_install(g_update_ver, install_callback, dl_progress, &u,
                            err, sizeof(err));
     g_dl_active = 0;
@@ -8073,6 +8597,7 @@ static int update_boot_worker(SceSize args, void *argp)
     g_upd_chk_rc = bs_update_check(g_upd_chk_ver, sizeof(g_upd_chk_ver));
     __sync_synchronize();
     g_upd_chk_state = 2;
+    bs_net_thread_cleanup();
     return 0;
 }
 
@@ -8210,6 +8735,7 @@ static void handle_ime(void)
             copy_str(g_pin_pick_query, sizeof(g_pin_pick_query), g_ime_buf);
             pin_picker_build();
         } else if (g_ime_buf[0]) {
+            search_hist_add(g_ime_buf);
             open_search(g_ime_buf);
         }
         g_ime_mode = 0;
@@ -8263,6 +8789,7 @@ static void update_anim(void)
 int main(void)
 {
     int i;
+    (void)*(volatile const unsigned int *)&sceUserMainThreadStackSize;
 
     mkdir(BS_DATA_DIR, 0777);
     mkdir(BS_PACKAGES_DIR, 0777);
@@ -8425,6 +8952,10 @@ int main(void)
             handle_pkg_prompt();
         } else if (g_data_prompt) {
             handle_data_prompt();
+        } else if (g_diag_open) {
+            handle_diag_modal();
+        } else if (g_search_pick) {
+            handle_search_pick();
         } else if (g_confirm) {
             handle_confirm();
         } else if (g_update_popup) {

@@ -165,7 +165,8 @@ void bs_html_to_text(const char *in, char *out, size_t cap)
                     continue;
                 }
             }
-            if (pending_nl) { if (o > 0) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+            if (pending_nl) { if (o > 0 && o + 1 < cap) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+            if (o + 1 >= cap) break;
             out[o++] = *p++;
             continue;
         }
@@ -175,9 +176,10 @@ void bs_html_to_text(const char *in, char *out, size_t cap)
             p++;
             continue;
         }
-        if (pending_nl) { if (o > 0) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
-        else if (pending_space && o > 0 && out[o - 1] != ' ' && out[o - 1] != '\n') out[o++] = ' ';
+        if (pending_nl) { if (o > 0 && o + 1 < cap) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+        else if (pending_space && o > 0 && out[o - 1] != ' ' && out[o - 1] != '\n' && o + 1 < cap) out[o++] = ' ';
         pending_space = 0;
+        if (o + 1 >= cap) break;
         out[o++] = *p++;
     }
     out[o] = 0;

@@ -123,9 +123,14 @@ int bs_backup_write_full(const char *path, const BsFav *favs, int fav_n,
             field_clean(sver);
             if (!tid[0] || !slug[0]) continue;
             if (len + 380 >= cap) { free(buf); return -1; }
-            len += (size_t)snprintf(buf + len, cap - len,
-                                    "P\t%s\t%s\t%s\t%s\t%s\n",
-                                    tid, slug, name, iver, sver);
+            if (pins[i].ignored)
+                len += (size_t)snprintf(buf + len, cap - len,
+                                        "P\t%s\t%s\t%s\t%s\t%s\t%d\n",
+                                        tid, slug, name, iver, sver, 1);
+            else
+                len += (size_t)snprintf(buf + len, cap - len,
+                                        "P\t%s\t%s\t%s\t%s\t%s\n",
+                                        tid, slug, name, iver, sver);
         }
     }
     if (mods && mod_n > 0) {
@@ -232,6 +237,7 @@ int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
                     if (nf >= 4) copy_str(pins[pn].name, sizeof(pins[pn].name), fields[3]);
                     if (nf >= 5) copy_str(pins[pn].inst_ver, sizeof(pins[pn].inst_ver), fields[4]);
                     if (nf >= 6) copy_str(pins[pn].sfo_ver, sizeof(pins[pn].sfo_ver), fields[5]);
+                    if (nf >= 7) pins[pn].ignored = atoi(fields[6]) ? 1 : 0;
                     pn++;
                     restored++;
                 }

@@ -5,9 +5,28 @@
 int bs_net_init(const char *ca_path);
 int bs_net_init_cancel(const char *ca_path, volatile int *cancel);
 void bs_net_shutdown(void);
+void bs_net_thread_cleanup(void);
 int bs_net_ready(void);
 int bs_net_connected(void);
 void bs_net_abort_all(void);
+
+typedef struct {
+    int net_ready;
+    int wifi_connected;
+    char ssid[40];
+    int rssi_pct;
+    char ip[24];
+    char dns[24];
+    int ca_present;
+    long ca_bytes;
+    int curl_rc;
+    long http_code;
+    int total_ms;
+    int ssl_ms;
+    char err[96];
+} BsNetDiag;
+
+void bs_net_diag(const char *test_url, BsNetDiag *out);
 
 int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code);
 int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,

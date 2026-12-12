@@ -55,7 +55,11 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
     if (!z) return -2;
 
     zip_int64_t num_entries = zip_get_num_entries(z, 0);
-    char buf[16384];
+    char *buf = (char *)malloc(16384);
+    if (!buf) {
+        zip_close(z);
+        return -9;
+    }
 
     for (zip_int64_t i = 0; i < num_entries; i++) {
         sceKernelPowerTick(0);
@@ -63,6 +67,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
         if (zip_stat_index(z, i, 0, &sb) == 0) {
             const char* filename = sb.name;
             if (!filename || !is_safe_entry_path(filename)) {
+                free(buf);
                 zip_close(z);
                 return -6;
             }
@@ -70,6 +75,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
             char target_path[512];
             int target_len = snprintf(target_path, sizeof(target_path), "%s/%s", dir, filename);
             if (target_len < 0 || (size_t)target_len >= sizeof(target_path)) {
+                free(buf);
                 zip_close(z);
                 return -7;
             }
@@ -82,6 +88,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
                 create_parent_dirs(target_path);
                 zip_file_t *zf = zip_fopen_index(z, i, 0);
                 if (!zf) {
+                    free(buf);
                     zip_close(z);
                     return -5;
                 }
@@ -90,7 +97,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
                 if (out_fd >= 0) {
                     zip_int64_t read_bytes;
                     int werr = 0;
-                    while ((read_bytes = zip_fread(zf, buf, sizeof(buf))) > 0) {
+                    while ((read_bytes = zip_fread(zf, buf, 16384)) > 0) {
                         if (sceIoWrite(out_fd, buf, (SceSize)read_bytes) != (SceSSize)read_bytes) {
                             werr = 1;
                             break;
@@ -99,11 +106,13 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
                     sceIoClose(out_fd);
                     if (werr || read_bytes < 0) {
                         zip_fclose(zf);
+                        free(buf);
                         zip_close(z);
                         return werr ? -8 : -3;
                     }
                 } else {
                     zip_fclose(zf);
+                    free(buf);
                     zip_close(z);
                     return -4;
                 }
@@ -116,6 +125,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
         }
     }
 
+    free(buf);
     zip_close(z);
     return 0;
 }
@@ -184,5 +194,99 @@ int zip_single_root(const char *zipname, char *root, size_t cap) {
     zip_close(z);
     if (first_len == 0 || !saw_dir || first_len + 1 > cap) return 0;
     memcpy(root, first, first_len + 1);
+    return 1;
+}
+
+static int ci_eq_str(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return *a == 0 && *b == 0;
+}
+
+int zip_has_pbp(const char *zipname, char *pbp_dir, size_t cap, int *single_root) {
+    int err = 0;
+    zip_t *z;
+    zip_int64_t num_entries, i;
+    char first[128];
+    size_t first_len = 0;
+    int all_same_root = 1;
+    int has_pbp = 0;
+    char best_dir[256];
+    size_t best_len = 9999;
+
+    if (pbp_dir && cap > 0) pbp_dir[0] = 0;
+    if (single_root) *single_root = 0;
+    if (!zipname || !pbp_dir || cap == 0) return -1;
+    best_dir[0] = 0;
+    first[0] = 0;
+
+    z = zip_open(zipname, 0, &err);
+    if (!z) return -2;
+    num_entries = zip_get_num_entries(z, 0);
+    for (i = 0; i < num_entries; i++) {
+        zip_stat_t sb;
+        const char *name, *sep, *last = NULL, *base;
+        size_t nlen, top_len, dir_len;
+        if (zip_stat_index(z, i, 0, &sb) != 0) continue;
+        name = sb.name;
+        if (!name || !is_safe_entry_path(name)) {
+            zip_close(z);
+            return -6;
+        }
+        nlen = strlen(name);
+        if (nlen == 0) continue;
+        sep = strpbrk(name, "/\\");
+        top_len = sep ? (size_t)(sep - name) : nlen;
+        if (strncmp(name, "__MACOSX/", 9) != 0 && strncmp(name, "__MACOSX\\", 9) != 0) {
+            if (first_len == 0) {
+                if (top_len < sizeof(first)) {
+                    memcpy(first, name, top_len);
+                    first[top_len] = 0;
+                    first_len = top_len;
+                } else {
+                    all_same_root = 0;
+                }
+            } else if (top_len != first_len || strncmp(first, name, top_len) != 0) {
+                all_same_root = 0;
+            }
+        }
+        if (name[nlen - 1] == '/' || name[nlen - 1] == '\\') continue;
+        if (strncmp(name, "__MACOSX/", 9) == 0 || strncmp(name, "__MACOSX\\", 9) == 0) continue;
+        {
+            const char *p = name + nlen;
+            while (p > name) {
+                p--;
+                if (*p == '/' || *p == '\\') {
+                    last = p;
+                    break;
+                }
+            }
+        }
+        base = last ? last + 1 : name;
+        dir_len = last ? (size_t)(last - name) : 0;
+        if (ci_eq_str(base, "EBOOT.PBP")) {
+            if (!has_pbp || dir_len < best_len) {
+                if (dir_len >= sizeof(best_dir) || dir_len >= cap) {
+                    zip_close(z);
+                    return -7;
+                }
+                memcpy(best_dir, name, dir_len);
+                best_dir[dir_len] = 0;
+                best_len = dir_len;
+                has_pbp = 1;
+            }
+        }
+    }
+    zip_close(z);
+    if (!has_pbp) return 0;
+    memcpy(pbp_dir, best_dir, best_len + 1);
+    if (single_root) {
+        *single_root = (all_same_root && best_len > 0 && best_len == first_len &&
+                        strncmp(best_dir, first, first_len) == 0) ? 1 : 0;
+    }
     return 1;
 }

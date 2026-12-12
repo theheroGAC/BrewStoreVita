@@ -267,6 +267,7 @@ static int pf_worker(SceSize args, void *argp)
         }
         free(data);
     }
+    bs_net_thread_cleanup();
     return 0;
 }
 

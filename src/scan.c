@@ -377,19 +377,21 @@ static void scan_eboot_chunk(EbootVerScan *st, const char *buf, size_t avail)
 }
 
 static void scan_eboot_zlib_seg(FILE *f, uint64_t off, uint64_t comp_sz,
-                                EbootVerScan *st, char *work, size_t work_cap)
+                                EbootVerScan *st, char *work, size_t work_cap,
+                                unsigned char *inbuf, size_t inbuf_cap)
 {
     z_stream zs;
-    unsigned char inbuf[16384];
     uint64_t left = comp_sz;
     size_t carry = 0, tot_out = 0;
 
+    if (!work || work_cap < 256 || !inbuf || inbuf_cap == 0) return;
+    if (off > 0x7FFFFFFFULL) return;
     if (fseek(f, (long)off, SEEK_SET) != 0) return;
     memset(&zs, 0, sizeof(zs));
     if (inflateInit(&zs) != Z_OK) return;
 
     while (left > 0 && st->tier != 1 && tot_out < 16 * 1024 * 1024) {
-        size_t want = left > sizeof(inbuf) ? sizeof(inbuf) : (size_t)left;
+        size_t want = left > inbuf_cap ? inbuf_cap : (size_t)left;
         size_t nr = fread(inbuf, 1, want, f);
         int zrc = Z_OK;
         if (nr == 0) break;
@@ -424,6 +426,8 @@ static void scan_eboot_raw_range(FILE *f, uint64_t off, uint64_t sz,
     uint64_t left = sz;
     size_t carry = 0;
 
+    if (!work || work_cap < 256) return;
+    if (off > 0x7FFFFFFFULL) return;
     if (fseek(f, (long)off, SEEK_SET) != 0) return;
     while (left > 0 && st->tier != 1) {
         size_t space = work_cap - 1 - carry;
@@ -444,8 +448,11 @@ static int scan_eboot_ver(const char *path, const char *title, char *out, size_t
     FILE *f;
     unsigned char hdr[0x400];
     size_t hlen;
+    long fsz_l;
+    uint64_t fsize = 0;
     EbootVerScan st;
     char *work;
+    unsigned char *inbuf;
     int scanned_fself = 0;
 
     if (!title || !title[0]) return 0;
@@ -456,19 +463,29 @@ static int scan_eboot_ver(const char *path, const char *title, char *out, size_t
 
     f = fopen(path, "rb");
     if (!f) return 0;
-    work = (char *)malloc(32768 + 256);
+    if (fseek(f, 0, SEEK_END) == 0) {
+        fsz_l = ftell(f);
+        if (fsz_l > 0) fsize = (uint64_t)fsz_l;
+        if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    } else {
+        fclose(f);
+        return 0;
+    }
+    work = (char *)malloc(32768 + 256 + 16384);
     if (!work) { fclose(f); return 0; }
+    inbuf = (unsigned char *)(work + 32768 + 256);
 
     hlen = fread(hdr, 1, sizeof(hdr), f);
     if (hlen >= 0x70 && hdr[0] == 'S' && hdr[1] == 'C' && hdr[2] == 'E' && hdr[3] == 0) {
         uint64_t elf_off = scan_rd64(hdr + 0x40);
         uint64_t phdr_off = scan_rd64(hdr + 0x48);
         uint64_t sec_off = scan_rd64(hdr + 0x58);
-        if (elf_off + 0x2E <= hlen) {
+        if (elf_off <= hlen && hlen - elf_off >= 0x2E) {
             uint16_t phnum = scan_rd16(hdr + elf_off + 0x2C);
-            if (phnum > 0 && phnum <= 16 && sec_off + (uint64_t)phnum * 32 <= hlen) {
+            uint64_t tbl_sz = (uint64_t)phnum * 32;
+            if (phnum > 0 && phnum <= 16 && sec_off <= hlen && hlen - sec_off >= tbl_sz) {
                 uint16_t si;
-                int have_phdr = (phdr_off >= elf_off && phdr_off + (uint64_t)phnum * 32 <= hlen);
+                int have_phdr = (phdr_off >= elf_off && phdr_off <= hlen && hlen - phdr_off >= tbl_sz);
                 scanned_fself = 1;
                 for (si = 0; si < phnum && st.tier != 1; si++) {
                     const unsigned char *se = hdr + sec_off + (size_t)si * 32;
@@ -479,8 +496,11 @@ static int scan_eboot_ver(const char *path, const char *title, char *out, size_t
                     if (have_phdr && scan_rd32(hdr + phdr_off + (size_t)si * 32) != 1)
                         continue;
                     if (ssz == 0 || enc == 1) continue;
-                    if (comp == 2)
-                        scan_eboot_zlib_seg(f, soff, ssz, &st, work, 32768 + 256);
+                    if (soff >= fsize || soff > 0x7FFFFFFFULL) continue;
+                    if (ssz > fsize - soff) ssz = fsize - soff;
+                    if (ssz == 0) continue;
+                    if (comp == 2 && ssz <= 16 * 1024 * 1024)
+                        scan_eboot_zlib_seg(f, soff, ssz, &st, work, 32768 + 256, inbuf, 16384);
                     else if (comp == 1 && ssz <= 16 * 1024 * 1024)
                         scan_eboot_raw_range(f, soff, ssz, &st, work, 32768 + 256);
                 }
@@ -489,7 +509,8 @@ static int scan_eboot_ver(const char *path, const char *title, char *out, size_t
     }
 
     if (!scanned_fself) {
-        scan_eboot_raw_range(f, 0, 8 * 1024 * 1024, &st, work, 32768 + 256);
+        uint64_t raw_cap = fsize > 0 && fsize < 8 * 1024 * 1024 ? fsize : 8 * 1024 * 1024;
+        scan_eboot_raw_range(f, 0, raw_cap, &st, work, 32768 + 256);
     }
 
     free(work);

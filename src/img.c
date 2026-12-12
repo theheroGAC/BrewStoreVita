@@ -247,6 +247,7 @@ static int icon_thread(SceSize args, void *argp)
             sceKernelUnlockMutex(g_lock, 1);
         }
     }
+    bs_net_thread_cleanup();
     return 0;
 }
 

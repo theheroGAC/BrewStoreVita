@@ -3,7 +3,7 @@
 A homebrew store front-end for the PlayStation Vita that browses the
 [Brewology](https://store.brewology.com/vita) catalog directly on the console.
 
-Version 1.04 — built for PS Vita (`BREWSVITA`)
+Version 1.05 — built for PS Vita (`BREWSVITA`)
 
 ## Features
 
@@ -16,6 +16,9 @@ Version 1.04 — built for PS Vita (`BREWSVITA`)
 - **Smart Installed Version & Update Detection**: Scans `ux0:app` using `param.sfo`, version text/Lua files, and compressed/uncompressed FSELF `eboot.bin` binaries (`PT_LOAD` segments) to detect real versions (even when `param.sfo` reports `00.00` or `01.00`, such as VitaDB Downloader), plus manual catalog linking, app launching, dependency checks, and uninstall (`SQUARE`, or `TRIANGLE` to remove `ux0:data/<TITLE_ID>`).
 - **Backup & SD2Vita Migration**: Export and restore favorites, queue, catalog links, and installed-app modlist via `ux0:data/BrewStore/backup.txt`.
 - **Offline Index & Caching**: Background catalog sync every 30 minutes (configurable), HTML/icon/screenshot disk caches in `ux0:data/BrewStore/`, and SHA-256 verification.
+
+- **Ignore updates, recent searches, PSP games**: DPAD Right on an app in Updates ignores/restores its update; search remembers your last 8 queries; .pbp or zipped EBOOT.PBP packages install to ux0:pspemu/PSP/GAME.
+- **Diagnostics**: Settings > Network & SSL test, plus ux0:data/BrewStore/brewstore.log.
 
 ## Controls
 

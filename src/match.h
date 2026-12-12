@@ -9,6 +9,7 @@ typedef struct {
     char name[160];
     char inst_ver[32];
     char sfo_ver[16];
+    int ignored;
 } BsPin;
 
 #define BS_PINS_MAX 256
@@ -21,6 +22,9 @@ int bs_pins_set(BsPin *pins, int *n, int max,
 int bs_pins_set_ver(BsPin *pins, int *n, int max,
                     const char *title_id, const char *slug, const char *name,
                     const char *inst_ver, const char *sfo_ver);
+int bs_pins_set_ignored(BsPin *pins, int *n, int max,
+                        const char *title_id, const char *slug, const char *name,
+                        int ignored);
 const char *bs_tier1_slug(const BsPin *pins, int n_pins,
                           const char *title_id);
 
@@ -35,6 +39,7 @@ int bs_index_find(const BsRow *rows, int n, const char *slug);
 enum {
     BS_CLS_UPDATE = 0,
     BS_CLS_UPTODATE,
+    BS_CLS_IGNORED,
     BS_CLS_NEWER,
     BS_CLS_UNKNOWN_VER,
     BS_CLS_NOT_IN_INDEX,

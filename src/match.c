@@ -100,6 +100,29 @@ int bs_pins_set_ver(BsPin *pins, int *n, int max,
     return -1;
 }
 
+int bs_pins_set_ignored(BsPin *pins, int *n, int max,
+                        const char *title_id, const char *slug, const char *name,
+                        int ignored)
+{
+    int i;
+    if (!pins || !n || !title_id || !title_id[0]) return -1;
+    for (i = 0; i < *n; i++) {
+        if (strcmp(pins[i].title_id, title_id) == 0) {
+            pins[i].ignored = ignored ? 1 : 0;
+            if (slug && slug[0] && !pins[i].slug[0])
+                copy_str(pins[i].slug, sizeof(pins[i].slug), slug);
+            if (name && name[0] && !pins[i].name[0])
+                copy_str(pins[i].name, sizeof(pins[i].name), name);
+            return 0;
+        }
+    }
+    if (!ignored) return 0;
+    if (!slug || !slug[0]) return -1;
+    if (bs_pins_set(pins, n, max, title_id, slug, name) != 0) return -1;
+    pins[*n - 1].ignored = 1;
+    return 0;
+}
+
 int bs_pins_load(const char *path, BsPin *pins, int max)
 {
     char *buf, *p;
@@ -110,14 +133,14 @@ int bs_pins_load(const char *path, BsPin *pins, int max)
     p = buf;
     while (*p && n < max) {
         char *eol = strchr(p, '\n');
-        char *fields[5];
+        char *fields[6];
         int nf;
         if (eol) *eol = 0;
         strip_eol(p);
         if (p[0] && p[0] != '#') {
             char line[512];
             copy_str(line, sizeof(line), p);
-            nf = split_tabs(line, fields, 5);
+            nf = split_tabs(line, fields, 6);
             if (nf >= 2 && fields[0][0] && fields[1][0]) {
                 memset(&pins[n], 0, sizeof(pins[n]));
                 copy_str(pins[n].title_id, sizeof(pins[n].title_id), fields[0]);
@@ -128,6 +151,8 @@ int bs_pins_load(const char *path, BsPin *pins, int max)
                     copy_str(pins[n].inst_ver, sizeof(pins[n].inst_ver), fields[3]);
                 if (nf >= 5)
                     copy_str(pins[n].sfo_ver, sizeof(pins[n].sfo_ver), fields[4]);
+                if (nf >= 6 && atoi(fields[5]) != 0)
+                    pins[n].ignored = 1;
                 n++;
             }
         }
@@ -158,7 +183,10 @@ int bs_pins_save(const char *path, const BsPin *pins, int n)
         field_clean(tid); field_clean(slug); field_clean(name);
         field_clean(iv); field_clean(sv);
         if (len + 384 >= cap) { free(buf); return -1; }
-        if (iv[0] || sv[0])
+        if (pins[i].ignored)
+            len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\t%s\t%s\t%d\n",
+                                    tid, slug, name, iv, sv, 1);
+        else if (iv[0] || sv[0])
             len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\t%s\t%s\n",
                                     tid, slug, name, iv, sv);
         else
@@ -336,14 +364,15 @@ void bs_updates_classify(const BsInstalledApp *inst, int n_inst,
     if (!inst || !out) return;
     for (i = 0; i < n_inst; i++) {
         BsUpdResult *r = &out[i];
-        const char *slug;
+        const BsPin *pin;
         memset(r, 0, sizeof(*r));
         r->row = -1;
-        slug = bs_tier1_slug(pins, n_pins, inst[i].title_id);
-        if (slug) {
+        pin = bs_pins_find(pins, n_pins, inst[i].title_id);
+        if (pin && pin->slug[0]) {
             r->tier = 1;
-            r->row = bs_index_find(index, n_index, slug);
+            r->row = bs_index_find(index, n_index, pin->slug);
             if (r->row < 0) { r->cls = BS_CLS_NOT_IN_INDEX; continue; }
+            if (pin->ignored) { r->cls = BS_CLS_IGNORED; continue; }
             if (bs_ver_is_zero(inst[i].app_ver)) { r->cls = BS_CLS_NO_VER; continue; }
             r->cls = classify_version(&inst[i], &index[r->row]);
             continue;

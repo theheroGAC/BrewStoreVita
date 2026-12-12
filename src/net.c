@@ -1,7 +1,10 @@
 #include "net.h"
 #include "sha256.h"
+#include "fileio.h"
+#include "version.h"
 #include <curl/curl.h>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/net/net.h>
 #include <psp2/net/netctl.h>
@@ -26,6 +29,19 @@ static char g_ca[512];
 static char g_net_mem[2 * 1024 * 1024] __attribute__((aligned(64)));
 static pthread_mutex_t *g_ssl_locks;
 static int g_ssl_num_locks;
+static SceUID g_rand_mtx = -1;
+static const RAND_METHOD *g_orig_rand_meth;
+
+#define NET_SLOT_MAX 16
+
+typedef struct {
+    SceUID tid;
+    CURL *curl;
+    int in_use;
+} BsCurlSlot;
+
+static BsCurlSlot g_curl_slots[NET_SLOT_MAX];
+static pthread_mutex_t g_curl_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct CRYPTO_dynlock_value {
     pthread_mutex_t mutex;
@@ -79,20 +95,102 @@ static void ssl_dyn_destroy(struct CRYPTO_dynlock_value *v,
     free(v);
 }
 
+static void bs_rand_seed(const void *buf, int num)
+{
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->seed)
+        g_orig_rand_meth->seed(buf, num);
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+}
+
+static int bs_rand_bytes(unsigned char *buf, int num)
+{
+    int rc = 0;
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->bytes)
+        rc = g_orig_rand_meth->bytes(buf, num);
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+    return rc;
+}
+
+static void bs_rand_cleanup(void)
+{
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->cleanup)
+        g_orig_rand_meth->cleanup();
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+}
+
+static void bs_rand_add(const void *buf, int num, double entropy)
+{
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->add)
+        g_orig_rand_meth->add(buf, num, entropy);
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+}
+
+static int bs_rand_pseudorand(unsigned char *buf, int num)
+{
+    int rc = 0;
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->pseudorand)
+        rc = g_orig_rand_meth->pseudorand(buf, num);
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+    return rc;
+}
+
+static int bs_rand_status(void)
+{
+    int rc = 0;
+    if (g_rand_mtx >= 0) sceKernelLockMutex(g_rand_mtx, 1, NULL);
+    if (g_orig_rand_meth && g_orig_rand_meth->status)
+        rc = g_orig_rand_meth->status();
+    if (g_rand_mtx >= 0) sceKernelUnlockMutex(g_rand_mtx, 1);
+    return rc;
+}
+
+static const RAND_METHOD g_bs_rand_meth = {
+    bs_rand_seed,
+    bs_rand_bytes,
+    bs_rand_cleanup,
+    bs_rand_add,
+    bs_rand_pseudorand,
+    bs_rand_status
+};
+
 static int ssl_locks_init(void)
 {
     int i, n;
+    if (g_rand_mtx < 0) {
+        g_rand_mtx = sceKernelCreateMutex("bs_ssl_rand",
+                                          SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, NULL);
+        if (g_rand_mtx < 0) return -1;
+    }
+    if (!g_orig_rand_meth) {
+        g_orig_rand_meth = RAND_SSLeay();
+        if (g_orig_rand_meth) RAND_set_rand_method(&g_bs_rand_meth);
+    }
     if (g_ssl_locks) return 0;
     n = CRYPTO_num_locks();
     if (n <= 0) return 0;
     g_ssl_locks = (pthread_mutex_t *)calloc((size_t)n, sizeof(pthread_mutex_t));
-    if (!g_ssl_locks) return -1;
+    if (!g_ssl_locks) {
+        RAND_set_rand_method(NULL);
+        g_orig_rand_meth = NULL;
+        sceKernelDeleteMutex(g_rand_mtx);
+        g_rand_mtx = -1;
+        return -1;
+    }
     for (i = 0; i < n; i++) {
         if (pthread_mutex_init(&g_ssl_locks[i], NULL) != 0) {
             int j;
             for (j = 0; j < i; j++) pthread_mutex_destroy(&g_ssl_locks[j]);
             free(g_ssl_locks);
             g_ssl_locks = NULL;
+            RAND_set_rand_method(NULL);
+            g_orig_rand_meth = NULL;
+            sceKernelDeleteMutex(g_rand_mtx);
+            g_rand_mtx = -1;
             return -1;
         }
     }
@@ -113,6 +211,12 @@ static void ssl_locks_shutdown(void)
     CRYPTO_set_dynlock_destroy_callback(NULL);
     CRYPTO_set_locking_callback(NULL);
     CRYPTO_THREADID_set_callback(NULL);
+    RAND_set_rand_method(NULL);
+    g_orig_rand_meth = NULL;
+    if (g_rand_mtx >= 0) {
+        sceKernelDeleteMutex(g_rand_mtx);
+        g_rand_mtx = -1;
+    }
     if (g_ssl_locks) {
         for (i = 0; i < g_ssl_num_locks; i++)
             pthread_mutex_destroy(&g_ssl_locks[i]);
@@ -172,6 +276,7 @@ int bs_net_init_cancel(const char *ca_path, volatile int *cancel)
     }
     f = fopen(g_ca, "rb");
     if (!f) {
+        bs_log_write("NET", "CA bundle missing: %s", g_ca);
         pthread_mutex_unlock(&g_init_lock);
         return -2;
     }
@@ -182,10 +287,12 @@ int bs_net_init_cancel(const char *ca_path, volatile int *cancel)
     p.size = sizeof(g_net_mem);
     p.flags = 0;
     if (sceNetInit(&p) < 0) {
+        bs_log_write("NET", "sceNetInit failed");
         pthread_mutex_unlock(&g_init_lock);
         return -1;
     }
     if (sceNetCtlInit() < 0) {
+        bs_log_write("NET", "sceNetCtlInit failed");
         sceNetTerm();
         pthread_mutex_unlock(&g_init_lock);
         return -1;
@@ -214,14 +321,18 @@ int bs_net_init_cancel(const char *ca_path, volatile int *cancel)
         return -3;
     }
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        bs_log_write("NET", "curl_global_init failed");
         ssl_locks_shutdown();
         sceNetCtlTerm();
         sceNetTerm();
         pthread_mutex_unlock(&g_init_lock);
         return -3;
     }
+    if (g_orig_rand_meth && RAND_get_rand_method() != &g_bs_rand_meth)
+        RAND_set_rand_method(&g_bs_rand_meth);
     g_abort_all = 0;
     g_ready = 1;
+    bs_log_write("NET", "net init ok conn=%d", bs_net_connected());
     pthread_mutex_unlock(&g_init_lock);
     return 0;
 }
@@ -231,19 +342,50 @@ int bs_net_init(const char *ca_path)
     return bs_net_init_cancel(ca_path, NULL);
 }
 
+void bs_net_thread_cleanup(void)
+{
+    SceUID me = sceKernelGetThreadId();
+    CURL *to_free[NET_SLOT_MAX];
+    int n = 0, i;
+
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (i = 0; i < NET_SLOT_MAX; i++) {
+        if (g_curl_slots[i].tid == me && !g_curl_slots[i].in_use) {
+            if (g_curl_slots[i].curl) to_free[n++] = g_curl_slots[i].curl;
+            g_curl_slots[i].curl = NULL;
+            g_curl_slots[i].tid = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+    for (i = 0; i < n; i++) curl_easy_cleanup(to_free[i]);
+}
+
 void bs_net_shutdown(void)
 {
+    CURL *to_free[NET_SLOT_MAX];
+    int n = 0, i;
+
     pthread_mutex_lock(&g_init_lock);
     if (!g_ready) {
         pthread_mutex_unlock(&g_init_lock);
         return;
     }
     g_abort_all = 1;
+    g_ready = 0;
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (i = 0; i < NET_SLOT_MAX; i++) {
+        if (!g_curl_slots[i].in_use) {
+            if (g_curl_slots[i].curl) to_free[n++] = g_curl_slots[i].curl;
+            g_curl_slots[i].curl = NULL;
+            g_curl_slots[i].tid = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+    for (i = 0; i < n; i++) curl_easy_cleanup(to_free[i]);
     curl_global_cleanup();
     ssl_locks_shutdown();
     sceNetCtlTerm();
     sceNetTerm();
-    g_ready = 0;
     pthread_mutex_unlock(&g_init_lock);
 }
 
@@ -258,10 +400,52 @@ static int abort_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     return (g_abort_all || (c && *c)) ? 1 : 0;
 }
 
-static CURL *easy_new(const char *url, long timeout, volatile int *cancel)
+static CURL *easy_acquire(const char *url, long timeout, volatile int *cancel)
 {
-    CURL *c = curl_easy_init();
-    if (!c) return NULL;
+    SceUID me = sceKernelGetThreadId();
+    CURL *c = NULL;
+    int slot = -1, i;
+
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (i = 0; i < NET_SLOT_MAX; i++) {
+        if (g_curl_slots[i].tid == me && !g_curl_slots[i].in_use) {
+            c = g_curl_slots[i].curl;
+            g_curl_slots[i].curl = NULL;
+            g_curl_slots[i].in_use = 1;
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (i = 0; i < NET_SLOT_MAX; i++) {
+            if (g_curl_slots[i].tid == 0 && !g_curl_slots[i].in_use &&
+                g_curl_slots[i].curl == NULL) {
+                g_curl_slots[i].tid = me;
+                g_curl_slots[i].in_use = 1;
+                slot = i;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+
+    if (c) {
+        curl_easy_reset(c);
+    } else {
+        c = curl_easy_init();
+        if (!c) {
+            if (slot >= 0) {
+                pthread_mutex_lock(&g_curl_pool_lock);
+                if (g_curl_slots[slot].tid == me && g_curl_slots[slot].in_use) {
+                    g_curl_slots[slot].tid = 0;
+                    g_curl_slots[slot].in_use = 0;
+                }
+                pthread_mutex_unlock(&g_curl_pool_lock);
+            }
+            return NULL;
+        }
+    }
+
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
@@ -283,6 +467,34 @@ static CURL *easy_new(const char *url, long timeout, volatile int *cancel)
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)cancel);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     return c;
+}
+
+static void easy_release(CURL *c, int reusable)
+{
+    SceUID me = sceKernelGetThreadId();
+    int keep = reusable && !g_abort_all && g_ready;
+    int i;
+
+    if (!c) return;
+    if (keep) curl_easy_reset(c);
+
+    pthread_mutex_lock(&g_curl_pool_lock);
+    for (i = 0; i < NET_SLOT_MAX; i++) {
+        if (g_curl_slots[i].tid == me && g_curl_slots[i].in_use &&
+            g_curl_slots[i].curl == NULL) {
+            if (keep && !g_abort_all && g_ready) {
+                g_curl_slots[i].curl = c;
+                g_curl_slots[i].in_use = 0;
+                c = NULL;
+            } else {
+                g_curl_slots[i].tid = 0;
+                g_curl_slots[i].in_use = 0;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_curl_pool_lock);
+    if (c) curl_easy_cleanup(c);
 }
 
 typedef struct { char *buf; size_t len, cap; int over; } MemBuf;
@@ -309,7 +521,7 @@ int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
     if (cancel && *cancel) return -3;
     mem.buf = buf; mem.len = 0; mem.cap = cap; mem.over = 0;
     buf[0] = 0;
-    c = easy_new(url, 30L, cancel);
+    c = easy_acquire(url, 30L, cancel);
     if (!c) return -1;
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, mem_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
@@ -320,10 +532,13 @@ int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
     if (http_code)
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
     curl_slist_free_all(hdr);
-    curl_easy_cleanup(c);
+    easy_release(c, rc == CURLE_OK && !mem.over && !(cancel && *cancel));
     if (cancel && *cancel) return -3;
     if (mem.over) return -2;
-    if (rc != CURLE_OK) return -1;
+    if (rc != CURLE_OK) {
+        bs_log_write("NET", "fetch err rc=%d url=%.80s", (int)rc, url);
+        return -1;
+    }
     if (mem.len > (size_t)0x7FFFFFFF) return -2;
     return (int)mem.len;
 }
@@ -371,14 +586,14 @@ int bs_net_fetch_mem_cancel(const char *url, unsigned char **out, size_t *len_ou
     if (cancel && *cancel) return -3;
     memset(&mem, 0, sizeof(mem));
     mem.limit = cap;
-    c = easy_new(url, timeout_s > 0 ? timeout_s : 45L, cancel);
+    c = easy_acquire(url, timeout_s > 0 ? timeout_s : 45L, cancel);
     if (!c) return -1;
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, grow_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
     rc = curl_easy_perform(c);
     if (rc == CURLE_OK && http_code)
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
-    curl_easy_cleanup(c);
+    easy_release(c, rc == CURLE_OK && !mem.over && !(cancel && *cancel));
     if (cancel && *cancel) {
         free(mem.buf);
         return -3;
@@ -482,22 +697,34 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 
 static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha)
 {
-    unsigned char chunk[65536];
+    unsigned char small_buf[4096];
+    unsigned char *chunk;
+    size_t chunk_cap = 65536;
     long long total = 0;
     FILE *f;
     f = fopen(part_path, "rb");
     if (!f) return -1;
+    chunk = (unsigned char *)malloc(chunk_cap);
+    if (!chunk) {
+        chunk = small_buf;
+        chunk_cap = sizeof(small_buf);
+    }
     for (;;) {
-        size_t n = fread(chunk, 1, sizeof(chunk), f);
+        size_t n = fread(chunk, 1, chunk_cap, f);
         if (n > 0) {
             bs_sha256_update(sha, chunk, n);
             total += (long long)n;
         }
-        if (n < sizeof(chunk)) {
-            if (ferror(f)) { fclose(f); return -1; }
+        if (n < chunk_cap) {
+            if (ferror(f)) {
+                if (chunk != small_buf) free(chunk);
+                fclose(f);
+                return -1;
+            }
             break;
         }
     }
+    if (chunk != small_buf) free(chunk);
     fclose(f);
     return total;
 }
@@ -610,7 +837,7 @@ int bs_net_download(const char *url, const char *part_path,
             g_dl_errno = errno;
             return BS_DL_ERR_OPEN;
         }
-        c = easy_new(url, 1800L, NULL);
+        c = easy_acquire(url, 1800L, NULL);
         if (!c) { fclose(d.f); return BS_DL_ERR_TRANSPORT; }
         curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
         curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https,http");
@@ -642,7 +869,8 @@ int bs_net_download(const char *url, const char *part_path,
                  curl_easy_strerror(rc));
         curl_slist_free_all(hdr);
         hdr = NULL;
-        curl_easy_cleanup(c);
+        easy_release(c, rc == CURLE_OK && !d.cancel && !d.io_error &&
+                        !d.range_bad && !d.cap_hit);
         if (fclose(d.f) != 0) {
             if (rc == CURLE_OK) {
                 rc = CURLE_WRITE_ERROR;
@@ -698,5 +926,82 @@ int bs_net_download(const char *url, const char *part_path,
         bs_sha256_hex(hash, sha_hex_out);
         return BS_DL_OK;
     }
+    bs_log_write("DL", "fail curl=%d http=%ld errno=%d msg=%s url=%.80s",
+                 g_dl_curl, g_dl_http, g_dl_errno, g_dl_curl_err, url);
     return BS_DL_ERR_TRANSPORT;
+}
+
+static size_t diag_discard(void *ptr, size_t size, size_t nmemb, void *userdata)
+{
+    (void)ptr;
+    (void)userdata;
+    return size * nmemb;
+}
+
+void bs_net_diag(const char *test_url, BsNetDiag *out)
+{
+    struct stat st;
+    const char *ca;
+    int state = SCE_NETCTL_STATE_DISCONNECTED;
+
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->curl_rc = -1;
+    out->net_ready = g_ready;
+
+    ca = g_ca[0] ? g_ca : BS_CA_PATH;
+    if (stat(ca, &st) == 0 && st.st_size > 0) {
+        out->ca_present = 1;
+        out->ca_bytes = (long)st.st_size;
+    }
+
+    if (g_ready && sceNetCtlInetGetState(&state) == 0) {
+        out->wifi_connected = (state == SCE_NETCTL_STATE_CONNECTED) ? 1 : 0;
+        if (out->wifi_connected) {
+            SceNetCtlInfo info;
+            memset(&info, 0, sizeof(info));
+            if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_SSID, &info) == 0)
+                snprintf(out->ssid, sizeof(out->ssid), "%s", info.ssid);
+            memset(&info, 0, sizeof(info));
+            if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_RSSI_PERCENTAGE, &info) == 0)
+                out->rssi_pct = (int)info.rssi_percentage;
+            memset(&info, 0, sizeof(info));
+            if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) == 0)
+                snprintf(out->ip, sizeof(out->ip), "%s", info.ip_address);
+            memset(&info, 0, sizeof(info));
+            if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_PRIMARY_DNS, &info) == 0)
+                snprintf(out->dns, sizeof(out->dns), "%s", info.primary_dns);
+        }
+    }
+
+    if (bs_net_ready() && test_url && test_url[0]) {
+        CURL *c = easy_acquire(test_url, 15L, NULL);
+        if (c) {
+            CURLcode rc;
+            double tot = 0.0, app = 0.0;
+            struct curl_slist *hdr = NULL;
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, diag_discard);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, NULL);
+            hdr = curl_slist_append(hdr, "Range: bytes=0-1023");
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
+            rc = curl_easy_perform(c);
+            out->curl_rc = (int)rc;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &out->http_code);
+            curl_easy_getinfo(c, CURLINFO_TOTAL_TIME, &tot);
+            curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME, &app);
+            out->total_ms = (int)(tot * 1000.0 + 0.5);
+            out->ssl_ms = (int)(app * 1000.0 + 0.5);
+            if (rc != CURLE_OK) {
+                snprintf(out->err, sizeof(out->err), "%s",
+                         curl_easy_strerror(rc));
+            }
+            curl_slist_free_all(hdr);
+            easy_release(c, rc == CURLE_OK);
+        }
+    }
+
+    bs_log_write("DIAG", "ready=%d wifi=%d ssid=%s ip=%s http=%ld curl=%d ms=%d ssl=%d ca=%d",
+                 out->net_ready, out->wifi_connected, out->ssid, out->ip,
+                 out->http_code, out->curl_rc, out->total_ms, out->ssl_ms,
+                 out->ca_present);
 }
