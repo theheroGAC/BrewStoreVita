@@ -305,26 +305,34 @@ void bs_url_encode(const char *in, char *out, size_t cap)
     out[o] = 0;
 }
 
-static int build_url(char *out, size_t cap, const char *path, int page)
+static int build_url_plat(char *out, size_t cap, int plat, const char *path, int page)
 {
     int n;
+    const char *base = plat == BS_PLAT_PSP ? "/psp" : BS_STORE_BASE;
     if (page > 1)
-        n = snprintf(out, cap, BS_STORE_HOST BS_STORE_BASE "%s?page=%d", path, page);
+        n = snprintf(out, cap, BS_STORE_HOST "%s%s?page=%d", base, path, page);
     else
-        n = snprintf(out, cap, BS_STORE_HOST BS_STORE_BASE "%s", path);
+        n = snprintf(out, cap, BS_STORE_HOST "%s%s", base, path);
     return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
-int bs_url_category(char *out, size_t cap, const char *cat_slug, int page)
+int bs_url_category_plat(char *out, size_t cap, int plat, const char *cat_slug,
+                         int page)
 {
     char path[224];
     if (!cat_slug || !cat_slug[0]) return -1;
     if (snprintf(path, sizeof(path), "/%s/", cat_slug) >= (int)sizeof(path))
         return -1;
-    return build_url(out, cap, path, page);
+    return build_url_plat(out, cap, plat, path, page);
 }
 
-int bs_url_search(char *out, size_t cap, const char *query, int page)
+int bs_url_category(char *out, size_t cap, const char *cat_slug, int page)
+{
+    return bs_url_category_plat(out, cap, BS_PLAT_VITA, cat_slug, page);
+}
+
+int bs_url_search_plat(char *out, size_t cap, int plat, const char *query,
+                       int page)
 {
     char enc[400], path[640];
     bs_url_encode(query ? query : "", enc, sizeof(enc));
@@ -333,16 +341,26 @@ int bs_url_search(char *out, size_t cap, const char *query, int page)
     else
         snprintf(path, sizeof(path), "/search/?q=%s", enc);
     if (strlen(path) >= sizeof(path)) return -1;
-    return build_url(out, cap, path, 1);
+    return build_url_plat(out, cap, plat, path, 1);
 }
 
-int bs_url_detail(char *out, size_t cap, const char *slug)
+int bs_url_search(char *out, size_t cap, const char *query, int page)
+{
+    return bs_url_search_plat(out, cap, BS_PLAT_VITA, query, page);
+}
+
+int bs_url_detail_plat(char *out, size_t cap, int plat, const char *slug)
 {
     char path[192];
     if (!slug || !slug[0]) return -1;
     if (snprintf(path, sizeof(path), "/%s/", slug) >= (int)sizeof(path))
         return -1;
-    return build_url(out, cap, path, 1);
+    return build_url_plat(out, cap, plat, path, 1);
+}
+
+int bs_url_detail(char *out, size_t cap, const char *slug)
+{
+    return bs_url_detail_plat(out, cap, BS_PLAT_VITA, slug);
 }
 
 static void norm_version(char *v)
@@ -410,11 +428,22 @@ int bs_parse_list(const char *html, BsRow *rows, int max_rows)
         r = &rows[count];
         memset(r, 0, sizeof(*r));
 
-        q = find_in(row, row_end, "href=\"" BS_STORE_BASE "/");
+        q = find_in(row, row_end, "href=\"/");
         if (q) {
-            const char *s = q + strlen("href=\"" BS_STORE_BASE "/");
-            const char *e = find_in(s, row_end, "/\"");
-            if (e) copy_span(r->slug, sizeof(r->slug), s, e);
+            const char *s = q + strlen("href=\"/");
+            if (strncmp(s, "vita/", 5) == 0) {
+                s += 5;
+                r->plat = BS_PLAT_VITA;
+            } else if (strncmp(s, "psp/", 4) == 0) {
+                s += 4;
+                r->plat = BS_PLAT_PSP;
+            } else {
+                s = NULL;
+            }
+            if (s) {
+                const char *e = find_in(s, row_end, "/\"");
+                if (e) copy_span(r->slug, sizeof(r->slug), s, e);
+            }
         }
         if (r->slug[0] == 0) { p = row_end; continue; }
         q = find_in(row, row_end, "dir=\"auto\">");
@@ -590,18 +619,43 @@ static void detail_row_to_file(const char *row, const char *row_end, BsFile *f)
         const char *hex = h + strlen("title=\"SHA-256 ");
         if (hex + 64 <= row_end)
             copy_span(f->sha256, sizeof(f->sha256), hex, hex + 64);
+    } else {
+        const char *sp = find_in(row, row_end, "<span title=\"");
+        if (sp) {
+            const char *hex = sp + strlen("<span title=\"");
+            int hex_ok = hex + 64 <= row_end;
+            int k;
+            for (k = 0; hex_ok && k < 64; k++)
+                if (!isxdigit((unsigned char)hex[k])) hex_ok = 0;
+            if (hex_ok)
+                copy_span(f->sha256, sizeof(f->sha256), hex, hex + 64);
+        }
     }
 
-    c = h ? find_in(h, row_end, "</td>") : NULL;
+    c = find_in(fs, row_end, "</td>");
     if (c) {
-        s = find_in(c, row_end, "<td>");
-        if (s) {
-            e = find_in(s + 4, row_end, "</td>");
-            if (e) {
-                copy_span(f->size_text, sizeof(f->size_text), s + 4, e);
-                trim(f->size_text);
-                f->size_bytes = bs_parse_human_size(f->size_text);
+        const char *q = c;
+        int cells = 0;
+        while (cells < 4) {
+            const char *cell_end;
+            char txt[sizeof(f->size_text)];
+            s = find_in(q, row_end, "<td");
+            if (!s) break;
+            e = find_in(s, row_end, ">");
+            if (!e) break;
+            cell_end = find_in(e, row_end, "</td>");
+            if (!cell_end) break;
+            if (!find_in(s, e, "class=\"hash\"")) {
+                copy_span(txt, sizeof(txt), e + 1, cell_end);
+                trim(txt);
+                if (txt[0]) {
+                    copy_cstr(f->size_text, sizeof(f->size_text), txt);
+                    f->size_bytes = bs_parse_human_size(f->size_text);
+                    break;
+                }
             }
+            q = cell_end + 5;
+            cells++;
         }
     }
 
@@ -663,6 +717,8 @@ static void detail_select_file(const char *html, const char *end, BsDetail *out)
     const char *p = html;
     const char *vpk = NULL, *vpk_end = NULL;
     const char *vpk_match = NULL, *vpk_match_end = NULL;
+    const char *pbp = NULL, *pbp_end = NULL;
+    const char *pbp_match = NULL, *pbp_match_end = NULL;
     const char *match = NULL, *match_end = NULL;
     const char *first = NULL, *first_end = NULL;
 
@@ -704,12 +760,16 @@ static void detail_select_file(const char *html, const char *end, BsDetail *out)
                         if (file_ext_is(name, ".vpk")) {
                             vpk_match = p;
                             vpk_match_end = te;
+                        } else if (file_ext_is(name, ".pbp")) {
+                            pbp_match = p;
+                            pbp_match_end = te;
                         }
                         if (!match) { match = p; match_end = te; }
                     }
                 }
             }
             if (!vpk && file_ext_is(name, ".vpk")) { vpk = p; vpk_end = te; }
+            if (!pbp && file_ext_is(name, ".pbp")) { pbp = p; pbp_end = te; }
             if (href && out->file_count < BS_MAX_FILES) {
                 detail_row_to_file(p, te, &out->files[out->file_count]);
                 if (out->files[out->file_count].dl_url[0]) out->file_count++;
@@ -719,7 +779,9 @@ static void detail_select_file(const char *html, const char *end, BsDetail *out)
     }
 
     if (vpk_match) detail_file_from_row(vpk_match, vpk_match_end, out);
+    else if (pbp_match) detail_file_from_row(pbp_match, pbp_match_end, out);
     else if (vpk) detail_file_from_row(vpk, vpk_end, out);
+    else if (pbp) detail_file_from_row(pbp, pbp_end, out);
     else if (match) detail_file_from_row(match, match_end, out);
     else if (first) detail_file_from_row(first, first_end, out);
 }
@@ -730,6 +792,10 @@ int bs_parse_detail(const char *html, BsDetail *out)
     if (!html || !out) return -1;
     memset(out, 0, sizeof(*out));
     out->size_bytes = -1;
+    out->plat = (strstr(html, "\"PlayStation Portable\"") != NULL ||
+                 strstr(html, "<li class=\"brand\"><a href=\"/psp/\">") != NULL ||
+                 strstr(html, "href=\"/psp/\">PSP Store</a>") != NULL)
+                    ? BS_PLAT_PSP : BS_PLAT_VITA;
     end = html + strlen(html);
 
     ld = find_in(html, end, "application/ld+json");

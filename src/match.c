@@ -60,18 +60,20 @@ const char *bs_tier1_slug(const BsPin *pins, int n_pins,
 }
 
 int bs_pins_set(BsPin *pins, int *n, int max,
-                const char *title_id, const char *slug, const char *name)
+                const char *title_id, const char *slug, const char *name,
+                int plat)
 {
     int i;
     if (!pins || !n || !title_id || !slug) return -1;
     for (i = 0; i < *n; i++) {
         if (strcmp(pins[i].title_id, title_id) == 0) {
-            if (strcmp(pins[i].slug, slug) != 0) {
+            if (strcmp(pins[i].slug, slug) != 0 || pins[i].plat != plat) {
                 pins[i].inst_ver[0] = 0;
                 pins[i].sfo_ver[0] = 0;
             }
             copy_str(pins[i].slug, sizeof(pins[i].slug), slug);
             copy_str(pins[i].name, sizeof(pins[i].name), name);
+            pins[i].plat = plat;
             return 0;
         }
     }
@@ -80,16 +82,17 @@ int bs_pins_set(BsPin *pins, int *n, int max,
     copy_str(pins[*n].title_id, sizeof(pins[*n].title_id), title_id);
     copy_str(pins[*n].slug, sizeof(pins[*n].slug), slug);
     copy_str(pins[*n].name, sizeof(pins[*n].name), name);
+    pins[*n].plat = plat;
     (*n)++;
     return 0;
 }
 
 int bs_pins_set_ver(BsPin *pins, int *n, int max,
                     const char *title_id, const char *slug, const char *name,
-                    const char *inst_ver, const char *sfo_ver)
+                    const char *inst_ver, const char *sfo_ver, int plat)
 {
     int i;
-    if (bs_pins_set(pins, n, max, title_id, slug, name) != 0) return -1;
+    if (bs_pins_set(pins, n, max, title_id, slug, name, plat) != 0) return -1;
     for (i = 0; i < *n; i++) {
         if (strcmp(pins[i].title_id, title_id) == 0) {
             copy_str(pins[i].inst_ver, sizeof(pins[i].inst_ver), inst_ver);
@@ -118,7 +121,7 @@ int bs_pins_set_ignored(BsPin *pins, int *n, int max,
     }
     if (!ignored) return 0;
     if (!slug || !slug[0]) return -1;
-    if (bs_pins_set(pins, n, max, title_id, slug, name) != 0) return -1;
+    if (bs_pins_set(pins, n, max, title_id, slug, name, BS_PLAT_VITA) != 0) return -1;
     pins[*n - 1].ignored = 1;
     return 0;
 }
@@ -133,14 +136,14 @@ int bs_pins_load(const char *path, BsPin *pins, int max)
     p = buf;
     while (*p && n < max) {
         char *eol = strchr(p, '\n');
-        char *fields[6];
-        int nf;
+                    char *fields[7];
+            int nf;
         if (eol) *eol = 0;
         strip_eol(p);
         if (p[0] && p[0] != '#') {
             char line[512];
             copy_str(line, sizeof(line), p);
-            nf = split_tabs(line, fields, 6);
+            nf = split_tabs(line, fields, 7);
             if (nf >= 2 && fields[0][0] && fields[1][0]) {
                 memset(&pins[n], 0, sizeof(pins[n]));
                 copy_str(pins[n].title_id, sizeof(pins[n].title_id), fields[0]);
@@ -153,6 +156,8 @@ int bs_pins_load(const char *path, BsPin *pins, int max)
                     copy_str(pins[n].sfo_ver, sizeof(pins[n].sfo_ver), fields[4]);
                 if (nf >= 6 && atoi(fields[5]) != 0)
                     pins[n].ignored = 1;
+                if (nf >= 7 && atoi(fields[6]) == 1)
+                    pins[n].plat = 1;
                 n++;
             }
         }
@@ -183,15 +188,10 @@ int bs_pins_save(const char *path, const BsPin *pins, int n)
         field_clean(tid); field_clean(slug); field_clean(name);
         field_clean(iv); field_clean(sv);
         if (len + 384 >= cap) { free(buf); return -1; }
-        if (pins[i].ignored)
-            len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\t%s\t%s\t%d\n",
-                                    tid, slug, name, iv, sv, 1);
-        else if (iv[0] || sv[0])
-            len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\t%s\t%s\n",
-                                    tid, slug, name, iv, sv);
-        else
-            len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\n",
-                                    tid, slug, name);
+        len += (size_t)snprintf(buf + len, cap - len,
+                                "%s\t%s\t%s\t%s\t%s\t%d\t%d\n",
+                                tid, slug, name, iv, sv,
+                                pins[i].ignored ? 1 : 0, pins[i].plat);
     }
     rc = bs_atomic_write(path, buf, len);
     free(buf);

@@ -18,6 +18,7 @@ typedef struct {
     long long size_bytes;
     long long when;
     int status;
+    int plat;
 } BsHistItem;
 
 int bs_hist_load(const char *path, BsHistItem *items, int max);

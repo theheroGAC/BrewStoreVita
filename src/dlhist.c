@@ -91,10 +91,10 @@ int bs_hist_save(const char *path, const BsHistItem *items, int n)
         field_clean(fpath);
         if (len + 1600 >= cap) { free(buf); return -1; }
         len += (size_t)snprintf(buf + len, cap - len,
-                                "H\t%lld\t%d\t%s\t%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%s\t%s\n",
+                                "H\t%lld\t%d\t%s\t%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%s\t%s\t%d\n",
                                 items[i].when, items[i].status, slug, name, ver,
                                 fname, sha, items[i].size_bytes, size, fpath,
-                                url, fmt);
+                                url, fmt, items[i].plat);
     }
     rc = bs_atomic_write(path, buf, len);
     free(buf);
@@ -114,7 +114,7 @@ int bs_hist_load(const char *path, BsHistItem *items, int max)
     while (*p) {
         char *eol = strchr(p, '\n');
         char line[1900];
-        char *fields[13];
+        char *fields[14];
         int nf;
 
         if (eol) *eol = 0;
@@ -129,7 +129,7 @@ int bs_hist_load(const char *path, BsHistItem *items, int max)
             header_ok = 1;
         } else if (line[0] && n < max) {
             BsHistItem *it = &items[n];
-            nf = split(line, fields, 13);
+            nf = split(line, fields, 14);
             if (fields[0][0] == 'H' && nf >= 11 && slug_valid(fields[3])) {
                 memset(it, 0, sizeof(*it));
                 it->when = atoll(fields[1]);
@@ -146,6 +146,7 @@ int bs_hist_load(const char *path, BsHistItem *items, int max)
                 if (it->path[0] && strncmp(it->path, "ux0:", 4) != 0) it->path[0] = 0;
                 if (nf >= 12) copy_str(it->dl_url, sizeof(it->dl_url), fields[11]);
                 if (nf >= 13) copy_str(it->format, sizeof(it->format), fields[12]);
+                if (nf >= 14) it->plat = atoi(fields[13]) == 1 ? 1 : 0;
                 n++;
             }
         }

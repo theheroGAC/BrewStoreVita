@@ -80,8 +80,8 @@ int bs_backup_write_full(const char *path, const BsFav *favs, int fav_n,
         field_clean(name);
         field_clean(ver);
         if (len + 340 >= cap) { free(buf); return -1; }
-        len += (size_t)snprintf(buf + len, cap - len, "F\t%s\t%s\t%s\n",
-                                slug, name, ver);
+        len += (size_t)snprintf(buf + len, cap - len, "F\t%s\t%s\t%s\t%d\n",
+                                slug, name, ver, favs[i].plat);
     }
     for (i = 0; i < q_n; i++) {
         char slug[96], name[160], ver[32], fname[192], sha[65], size[24];
@@ -104,9 +104,9 @@ int bs_backup_write_full(const char *path, const BsFav *favs, int fav_n,
         field_clean(fmt);
         if (len + 1700 >= cap) { free(buf); return -1; }
         len += (size_t)snprintf(buf + len, cap - len,
-                                "Q\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                                "Q\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
                                 q[i].state, slug, name, ver, fname, sha, size,
-                                url, fmt);
+                                url, fmt, q[i].det.plat);
     }
     if (pins && pin_n > 0) {
         for (i = 0; i < pin_n; i++) {
@@ -123,14 +123,10 @@ int bs_backup_write_full(const char *path, const BsFav *favs, int fav_n,
             field_clean(sver);
             if (!tid[0] || !slug[0]) continue;
             if (len + 380 >= cap) { free(buf); return -1; }
-            if (pins[i].ignored)
-                len += (size_t)snprintf(buf + len, cap - len,
-                                        "P\t%s\t%s\t%s\t%s\t%s\t%d\n",
-                                        tid, slug, name, iver, sver, 1);
-            else
-                len += (size_t)snprintf(buf + len, cap - len,
-                                        "P\t%s\t%s\t%s\t%s\t%s\n",
-                                        tid, slug, name, iver, sver);
+            len += (size_t)snprintf(buf + len, cap - len,
+                                    "P\t%s\t%s\t%s\t%s\t%s\t%d\t%d\n",
+                                    tid, slug, name, iver, sver,
+                                    pins[i].ignored ? 1 : 0, pins[i].plat);
         }
     }
     if (mods && mod_n > 0) {
@@ -179,7 +175,7 @@ int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
     while (*p) {
         char *eol = strchr(p, '\n');
         char line[1800];
-        char *fields[10];
+        char *fields[12];
         int nf;
 
         if (eol) *eol = 0;
@@ -197,13 +193,15 @@ int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
             }
             header_ok = 1;
         } else if (line[0]) {
-            nf = split(line, fields, 10);
+            nf = split(line, fields, 12);
             if (fields[0][0] == 'F' && nf >= 2 && slug_valid(fields[1])) {
-                if (fn < fav_max && bs_favs_find(favs, fn, fields[1]) < 0) {
+                int fplat = (nf >= 5 && atoi(fields[4]) == 1) ? 1 : 0;
+                if (fn < fav_max && bs_favs_find(favs, fn, fields[1], fplat) < 0) {
                     memset(&favs[fn], 0, sizeof(favs[fn]));
                     copy_str(favs[fn].slug, sizeof(favs[fn].slug), fields[1]);
                     if (nf >= 3) copy_str(favs[fn].name, sizeof(favs[fn].name), fields[2]);
                     if (nf >= 4) copy_str(favs[fn].version, sizeof(favs[fn].version), fields[3]);
+                    favs[fn].plat = fplat;
                     fn++;
                     restored++;
                 }
@@ -226,6 +224,7 @@ int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
                     }
                     if (nf >= 9) copy_str(it->det.dl_url, sizeof(it->det.dl_url), fields[8]);
                     if (nf >= 10) copy_str(it->det.format, sizeof(it->det.format), fields[9]);
+                    if (nf >= 11) it->det.plat = atoi(fields[10]) == 1 ? 1 : 0;
                     qn++;
                     restored++;
                 }
@@ -238,6 +237,7 @@ int bs_backup_read_full(const char *path, BsFav *favs, int *fav_n, int fav_max,
                     if (nf >= 5) copy_str(pins[pn].inst_ver, sizeof(pins[pn].inst_ver), fields[4]);
                     if (nf >= 6) copy_str(pins[pn].sfo_ver, sizeof(pins[pn].sfo_ver), fields[5]);
                     if (nf >= 7) pins[pn].ignored = atoi(fields[6]) ? 1 : 0;
+                    if (nf >= 8) pins[pn].plat = atoi(fields[7]) == 1 ? 1 : 0;
                     pn++;
                     restored++;
                 }

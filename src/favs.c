@@ -27,25 +27,27 @@ static void strip_eol(char *s)
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
 }
 
-int bs_favs_find(const BsFav *favs, int n, const char *slug)
+int bs_favs_find(const BsFav *favs, int n, const char *slug, int plat)
 {
     int i;
     if (!slug) return -1;
     for (i = 0; i < n; i++)
-        if (strcmp(favs[i].slug, slug) == 0) return i;
+        if (favs[i].plat == plat && strcmp(favs[i].slug, slug) == 0) return i;
     return -1;
 }
 
 int bs_favs_add(BsFav *favs, int *count,
-                const char *slug, const char *name, const char *version)
+                const char *slug, const char *name, const char *version,
+                int plat)
 {
     if (!favs || !count || !slug || !slug[0]) return -1;
-    if (bs_favs_find(favs, *count, slug) >= 0) return -2;
+    if (bs_favs_find(favs, *count, slug, plat) >= 0) return -2;
     if (*count >= BS_FAVS_MAX) return -1;
     memset(&favs[*count], 0, sizeof(favs[*count]));
     copy_str(favs[*count].slug, sizeof(favs[*count].slug), slug);
     copy_str(favs[*count].name, sizeof(favs[*count].name), name);
     copy_str(favs[*count].version, sizeof(favs[*count].version), version);
+    favs[*count].plat = plat;
     (*count)++;
     return 0;
 }
@@ -74,8 +76,8 @@ int bs_favs_save(const char *path, const BsFav *favs, int n)
         copy_str(ver, sizeof(ver), favs[i].version);
         field_clean(slug); field_clean(name); field_clean(ver);
         if (len + 320 >= cap) { free(buf); return -1; }
-        len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\n",
-                                slug, name, ver);
+        len += (size_t)snprintf(buf + len, cap - len, "%s\t%s\t%s\t%d\n",
+                                slug, name, ver, favs[i].plat);
     }
     rc = bs_atomic_write(path, buf, len);
     free(buf);
@@ -93,7 +95,7 @@ int bs_favs_load(const char *path, BsFav *favs, int max)
     while (*p && n < max) {
         char *eol = strchr(p, '\n');
         char line[512];
-        char *fields[3];
+        char *fields[4];
         int nf = 0;
         char *q;
         if (eol) *eol = 0;
@@ -101,7 +103,7 @@ int bs_favs_load(const char *path, BsFav *favs, int max)
         if (p[0] && p[0] != '#') {
             copy_str(line, sizeof(line), p);
             q = line;
-            while (nf < 3) {
+            while (nf < 4) {
                 char *tab;
                 fields[nf++] = q;
                 tab = strchr(q, '\t');
@@ -114,6 +116,7 @@ int bs_favs_load(const char *path, BsFav *favs, int max)
                 copy_str(favs[n].slug, sizeof(favs[n].slug), fields[0]);
                 if (nf >= 2) copy_str(favs[n].name, sizeof(favs[n].name), fields[1]);
                 if (nf >= 3) copy_str(favs[n].version, sizeof(favs[n].version), fields[2]);
+                if (nf >= 4) favs[n].plat = atoi(fields[3]) == 1 ? 1 : 0;
                 n++;
             }
         }

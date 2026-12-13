@@ -3,11 +3,12 @@
 A homebrew store front-end for the PlayStation Vita that browses the
 [Brewology](https://store.brewology.com/vita) catalog directly on the console.
 
-Version 1.05 — built for PS Vita (`BREWSVITA`)
+Version 1.06 — built for PS Vita (`BREWSVITA`)
 
 ## Features
 
 - **Full Brewology Catalog**: Browse New, Apps, Games, Emulators, Plugins, and Dev categories with sorting, filtering (`READY VPK`, `NEEDS DATA`, `PLUGIN`, updates, installed status), favorites, screenshots viewer, and local/web search.
+- **Separate PSP Catalog**: The `PSP` tile opens a dedicated PSP screen (New, Games, Apps, Emulators, Plugins, Tools). PSP lists and pages stay apart from the PS Vita ones, and PSP packages install to `ux0:pspemu/PSP/GAME`. The `Update` pill compares the version inside the installed `EBOOT.PBP` with the catalog.
 - **Full Touchscreen & Physical Controls**: Full front touchscreen support across every screen, header, footer, tab, list, and dialog (tap to open/select, drag to scroll, swipe left/right to turn pages/tabs) alongside full D-Pad, left stick, and button controls.
 - **Resumable Downloads & Background Queue**: Download `.vpk`, `.pkg`, and `.zip` files to `ux0:pkgs` with `.part` resume, automatic retries, pause/resume from the header, Download All queue mode, and persistent History with Retry/Install.
 - **Anti-Standby & Free-Space Pre-Check**: Keeps Wi-Fi awake (`sceKernelPowerTick`) during active downloads/sync and estimates real `ux0:` space needed (package + extraction + promotion) before starting.

@@ -114,9 +114,9 @@ int bs_queue_save(const char *path, const BsQueueItem *items, int n)
         field_clean(url); field_clean(fmt);
         if (len + 1400 >= cap) { free(buf); return -1; }
         len += (size_t)snprintf(buf + len, cap - len,
-                                "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+                                "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%d\n",
                                 it->state, slug, name, ver, fname, sha,
-                                size, url, it->last_rc, fmt);
+                                size, url, it->last_rc, fmt, it->det.plat);
     }
     rc = bs_atomic_write(path, buf, len);
     free(buf);
@@ -140,13 +140,13 @@ int bs_queue_load(const char *path, BsQueueItem *items, int max,
             if (strcmp(p, "# brewstore-vita-queue v2") == 0) header_ok = 1;
             else { free(buf); if (bad_lines) *bad_lines = 0; return 0; }
         } else if (p[0]) {
-            char *fields[10];
+            char *fields[11];
             int nf = 0;
             char *q = p;
             char line[1600];
             copy_str(line, sizeof(line), p);
             q = line;
-            while (nf < 10) {
+            while (nf < 11) {
                 char *tab;
                 fields[nf++] = q;
                 tab = strchr(q, '\t');
@@ -171,6 +171,7 @@ int bs_queue_load(const char *path, BsQueueItem *items, int max,
                 copy_str(it->det.dl_url, sizeof(it->det.dl_url), fields[7]);
                 it->last_rc = (nf >= 9) ? atoi(fields[8]) : 0;
                 if (nf >= 10) copy_str(it->det.format, sizeof(it->det.format), fields[9]);
+                if (nf >= 11) it->det.plat = atoi(fields[10]) == 1 ? 1 : 0;
                 if (it->slug[0]) n++;
                 else bad++;
             } else if (nf < 8) {

@@ -43,6 +43,7 @@
 #include "settings.h"
 #include "backup.h"
 #include "dlhist.h"
+#include "sha256.h"
 
 #define HTML_CAP (512 * 1024)
 #define BS_DL_SPACE_RESERVE (8LL * 1024 * 1024)
@@ -70,38 +71,57 @@ enum {
     SCR_PKGS,
     SCR_FILES,
     SCR_SETTINGS,
+    SCR_PSP,
+    SCR_PSPB,
     SCR_BOOT
 };
 
-enum { HK_CAT = 0, HK_UPDATES, HK_SEARCH, HK_FAVS, HK_QUEUE, HK_PKGS, HK_HELP };
-enum { CAT_NEW = 0, CAT_APPS, CAT_GAMES, CAT_EMU, CAT_PLUG, CAT_DEV, CAT_SEARCH };
+enum { HK_CAT = 0, HK_UPDATES, HK_SEARCH, HK_FAVS, HK_QUEUE, HK_PKGS, HK_HELP, HK_PSP };
+enum {
+    CAT_NEW = 0, CAT_APPS, CAT_GAMES, CAT_EMU, CAT_PLUG, CAT_DEV, CAT_SEARCH,
+    CAT_PSP_NEW = 7, CAT_PSP_GAMES, CAT_PSP_APPS, CAT_PSP_EMU, CAT_PSP_PLUG,
+    CAT_PSP_TOOLS, CAT_COUNT
+};
 
-static const char *CAT_SLUGS[6] = {"new", "apps", "games", "emulators", "plugins", "dev"};
-static const char *CAT_NAMES[6] = {"New", "Apps", "Games", "Emulators", "Plugins", "Dev"};
-static const int CAT_ICONS[6] = {ICON_NEW, ICON_GRID, ICON_GAME, ICON_EMU, ICON_PLUG, ICON_CODE};
+static const char *CAT_SLUGS[CAT_COUNT] = {
+    "new", "apps", "games", "emulators", "plugins", "dev", "search",
+    "new", "games", "apps", "emulators", "plugins", "tools"
+};
+static const char *CAT_NAMES[CAT_COUNT] = {
+    "New", "Apps", "Games", "Emulators", "Plugins", "Dev", "Search",
+    "PSP New", "PSP Games", "PSP Apps", "PSP Emulators", "PSP Plugins",
+    "PSP Tools"
+};
+static const int CAT_ICONS[CAT_COUNT] = {
+    ICON_NEW, ICON_GRID, ICON_GAME, ICON_EMU, ICON_PLUG, ICON_CODE, ICON_SEARCH,
+    ICON_NEW, ICON_GAME, ICON_GRID, ICON_EMU, ICON_PLUG, ICON_CODE
+};
+
+#define HOME_COUNT 13
 
 typedef struct {
     const char *label;
     const char *sub;
-    const char *slug;
+    int cat;
     int icon;
     int kind;
     unsigned int color;
 } HomeItem;
 
-static const HomeItem HOME[12] = {
-    {"New", "Latest releases", "new", ICON_NEW, HK_CAT, C_ACCENT},
-    {"Apps", "Utilities and tools", "apps", ICON_GRID, HK_CAT, C_ACCENT},
-    {"Games", "Homebrew", "games", ICON_GAME, HK_CAT, C_ACCENT},
-    {"Emulators", "Retro and consoles", "emulators", ICON_EMU, HK_CAT, C_ACCENT},
-    {"Plugins", "Kernel and tweaks", "plugins", ICON_PLUG, HK_CAT, C_ACCENT},
-    {"Dev", "Tools", "dev", ICON_CODE, HK_CAT, C_ACCENT},
-    {"Updates", "Compare installed", "", ICON_UPDATE, HK_UPDATES, C_ACCENT},
-    {"Search", "Brewology catalog", "", ICON_SEARCH, HK_SEARCH, C_ACCENT},
-    {"Favorites", "Your saved apps", "", ICON_STAR, HK_FAVS, C_ACCENT},
-    {"Downloads", "Queue, history and cleanup", "", ICON_QUEUE, HK_QUEUE, C_ACCENT},
-    {"Packages", "Files in ux0:pkgs", "", ICON_FOLDER, HK_PKGS, C_ACCENT},
-    {"Guide", "Controls and credits", "", ICON_INFO, HK_HELP, C_ACCENT}
+static const HomeItem HOME[HOME_COUNT] = {
+    {"New", "Latest releases", CAT_NEW, ICON_NEW, HK_CAT, C_ACCENT},
+    {"PSP", "Adrenaline homebrew", -1, ICON_PLAY, HK_PSP, C_ACCENT},
+    {"Apps", "Utilities and tools", CAT_APPS, ICON_GRID, HK_CAT, C_ACCENT},
+    {"Games", "Homebrew", CAT_GAMES, ICON_GAME, HK_CAT, C_ACCENT},
+    {"Emulators", "Retro and consoles", CAT_EMU, ICON_EMU, HK_CAT, C_ACCENT},
+    {"Plugins", "Kernel and tweaks", CAT_PLUG, ICON_PLUG, HK_CAT, C_ACCENT},
+    {"Dev", "Tools", CAT_DEV, ICON_CODE, HK_CAT, C_ACCENT},
+    {"Updates", "Compare installed", -1, ICON_UPDATE, HK_UPDATES, C_ACCENT},
+    {"Search", "Brewology catalog", -1, ICON_SEARCH, HK_SEARCH, C_ACCENT},
+    {"Favorites", "Your saved apps", -1, ICON_STAR, HK_FAVS, C_ACCENT},
+    {"Downloads", "Queue, history and cleanup", -1, ICON_QUEUE, HK_QUEUE, C_ACCENT},
+    {"Packages", "Files in ux0:pkgs", -1, ICON_FOLDER, HK_PKGS, C_ACCENT},
+    {"Guide", "Controls and credits", -1, ICON_INFO, HK_HELP, C_ACCENT}
 };
 
 typedef struct {
@@ -122,6 +142,7 @@ static int g_update_checked;
 static int g_just_updated;
 static int g_ui_cancelled;
 static int g_search_online;
+static int g_search_plat;
 static int g_diag_open;
 static BsNetDiag g_diag;
 static long long g_ext_free[2] = {-1, -1};
@@ -200,6 +221,10 @@ static int g_list_favs;
 static int g_filter;
 static int g_list_local;
 static long g_last_page_time;
+static int g_plat;
+static int g_detail_plat;
+static int g_list_back = SCR_HOME;
+static int g_psp_sel;
 
 static BsDetail g_det;
 static int g_detail_have;
@@ -235,6 +260,9 @@ static BsPkgFile g_pkgs[BS_PKG_MAX];
 static int g_pkg_n;
 static long long g_pkg_total;
 static int g_pkg_sel;
+static int g_pspb_n;
+static int g_pspb_sel;
+static int g_pspb_map[BS_PKG_MAX];
 static int g_upd_tab;
 static BsUpdResult g_upd[BS_SCAN_MAX];
 static UpdLine g_upd_lines[BS_SCAN_MAX + BS_INDEX_MAX];
@@ -653,13 +681,14 @@ static unsigned int analog_nav_bits(void)
 static int home_tile_at(float x, float y)
 {
     float x0 = 26.0f, y0 = 122.0f;
-    float cw = 288.0f, ch = 76.0f;
+    float cw = 216.0f, ch = 76.0f;
     float gx = 14.0f, gy = 10.0f;
     int col = (int)((x - x0) / (cw + gx));
     int row = (int)((y - y0) / (ch + gy));
     int i;
-    if (col < 0 || col > 2 || row < 0 || row > 3) return -1;
-    i = row * 3 + col;
+    if (col < 0 || col > 3 || row < 0 || row > 3) return -1;
+    i = row * 4 + col;
+    if (i >= HOME_COUNT) return -1;
     {
         float tx = x0 + col * (cw + gx);
         float ty = y0 + row * (ch + gy);
@@ -1373,7 +1402,8 @@ static void req_analyze_detail(AppReqInfo *info)
     int io_st = ioplus ? tai_config_status("ioplus.skprx", io_cfg, sizeof(io_cfg)) : -1;
     int rp_st = tai_config_status("repatch", rp_cfg, sizeof(rp_cfg));
     int is_plugin = detail_is_plugin(&g_det);
-    int is_psp = strcasecmp(g_detail_cat, "PSP") == 0 ||
+    int is_psp = g_det.plat == BS_PLAT_PSP ||
+                 strcasecmp(g_detail_cat, "PSP") == 0 ||
                  req_detail_has("adrenaline") || req_detail_has("pspemu") ||
                  req_detail_has("eboot.pbp");
     int has_data = req_ends_with_ci(g_det.filename, ".zip") ||
@@ -1391,8 +1421,8 @@ static void req_analyze_detail(AppReqInfo *info)
             has_data = 1;
     }
     if (is_plugin) info->pkg_kind = REQ_PKG_PLUGIN;
-    else if (has_data) info->pkg_kind = REQ_PKG_DATA;
     else if (is_psp) info->pkg_kind = REQ_PKG_PSP;
+    else if (has_data) info->pkg_kind = REQ_PKG_DATA;
     else info->pkg_kind = REQ_PKG_VPK;
 
     info->needed[REQ_DEP_SHACCCG] = req_detail_has("libshacccg") || req_detail_has("shacccg") ||
@@ -1670,7 +1700,9 @@ static const BsSlugInst *badge_for(const char *slug)
 
 static const BsSlugInst *launchable_inst(void)
 {
-    const BsSlugInst *b = badge_for(g_slug);
+    const BsSlugInst *b;
+    if (g_detail_plat != BS_PLAT_VITA) return NULL;
+    b = badge_for(g_slug);
     if (!b || !b->title_id[0]) return NULL;
     if (strcmp(b->title_id, BS_TITLE_ID) == 0) return NULL;
     return b;
@@ -1695,8 +1727,9 @@ static int app_update_pending(const char *slug, const char *store_ver)
 
 static void auto_pin(const BsDetail *d, const char *slug)
 {
-    if (!d->install_as[0]) return;
-    if (bs_pins_set(g_pins, &g_pin_n, BS_PINS_MAX, d->install_as, slug, d->name)) {
+    if (!d || d->plat != BS_PLAT_VITA || !d->install_as[0]) return;
+    if (bs_pins_set(g_pins, &g_pin_n, BS_PINS_MAX, d->install_as, slug, d->name,
+                    d->plat)) {
         bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
         rebuild_slug_map();
         refresh_rows_view();
@@ -1841,11 +1874,95 @@ static void home_badges_refresh(void)
     g_home_new_count = nw;
 }
 
+#define BS_PSP_SCAN_MAX 128
+static char g_psp_dirs[BS_PSP_SCAN_MAX][64];
+static char g_psp_titles[BS_PSP_SCAN_MAX][96];
+static char g_psp_vers[BS_PSP_SCAN_MAX][24];
+static int g_psp_scan_n;
+
+static void psp_folder_slug(const char *slug, char *out, size_t cap)
+{
+    size_t i, n = 0;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    for (i = 0; slug && slug[i] && n + 1 < cap; i++) {
+        char c = slug[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_')
+            out[n++] = c;
+        else if (c == ' ' || c == '\'' || c == '!' || c == '.' || c == '&' || c == ',')
+            out[n++] = '_';
+    }
+    out[n] = 0;
+}
+
+static void psp_scan_installed(void)
+{
+    DIR *d;
+    struct dirent *de;
+    int n = 0;
+    g_psp_scan_n = 0;
+    d = opendir(BS_PSP_GAME_DIR);
+    if (!d) return;
+    while ((de = readdir(d)) != NULL && n < BS_PSP_SCAN_MAX) {
+        char path[340];
+        char title[96];
+        char ver[24];
+        struct stat st;
+        if (de->d_name[0] == '.') continue;
+        if (strlen(de->d_name) >= sizeof(g_psp_dirs[0])) continue;
+        snprintf(path, sizeof(path), "%s/%s", BS_PSP_GAME_DIR, de->d_name);
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        snprintf(path, sizeof(path), "%s/%s/EBOOT.PBP", BS_PSP_GAME_DIR, de->d_name);
+        title[0] = 0;
+        ver[0] = 0;
+        bs_pbp_info(path, title, sizeof(title), ver, sizeof(ver));
+        copy_str(g_psp_dirs[n], sizeof(g_psp_dirs[n]), de->d_name);
+        copy_str(g_psp_titles[n], sizeof(g_psp_titles[n]), title);
+        copy_str(g_psp_vers[n], sizeof(g_psp_vers[n]), ver);
+        n++;
+    }
+    closedir(d);
+    g_psp_scan_n = n;
+}
+
+static int psp_installed_ver(const char *slug, const char *name,
+                             char *ver, size_t cap)
+{
+    char want[48], want_name[96];
+    int i, hit = -1;
+    if (ver && cap > 0) ver[0] = 0;
+    psp_folder_slug(slug, want, sizeof(want));
+    bs_name_norm(name ? name : "", want_name, sizeof(want_name));
+    if (!want[0] && !want_name[0]) return 0;
+    for (i = 0; i < g_psp_scan_n; i++) {
+        if (want[0] && strcmp(g_psp_dirs[i], want) == 0) {
+            hit = i;
+            break;
+        }
+    }
+    if (hit < 0 && want_name[0]) {
+        for (i = 0; i < g_psp_scan_n; i++) {
+            char have[96];
+            bs_name_norm(g_psp_titles[i], have, sizeof(have));
+            if (have[0] && strcmp(have, want_name) == 0) {
+                hit = i;
+                break;
+            }
+        }
+    }
+    if (hit < 0) return 0;
+    if (ver && cap > 0) copy_str(ver, cap, g_psp_vers[hit]);
+    return 1;
+}
+
 static void scan_installed(void)
 {
     int i, k;
     g_inst_n = bs_scan_games(BS_GAME_ROOT, g_inst, BS_SCAN_MAX);
     if (g_inst_n < 0) g_inst_n = 0;
+    psp_scan_installed();
     for (i = 0; i < g_inst_n; i++) {
         const BsPin *pin;
         if (strcmp(g_inst[i].title_id, BS_TITLE_ID) == 0 &&
@@ -1900,6 +2017,7 @@ static int row_type_kind(const BsRow *r)
 {
     int fmt_vpk;
     if (!r) return REQ_PKG_VPK;
+    if (r->plat == BS_PLAT_PSP) return REQ_PKG_PSP;
     if (req_has_ci(r->format, "skprx") || req_has_ci(r->format, "suprx") ||
         req_has_ci(r->format, "plugin"))
         return REQ_PKG_PLUGIN;
@@ -1939,6 +2057,14 @@ static int row_matches_filter(const BsRow *r)
     if (g_filter == 4) return row_type_kind(r) == REQ_PKG_VPK;
     if (g_filter == 5) return row_type_kind(r) == REQ_PKG_DATA;
     if (g_filter == 6) return row_type_kind(r) == REQ_PKG_PLUGIN;
+    if (r->plat == BS_PLAT_PSP) {
+        char pspv[24];
+        int ok = psp_installed_ver(r->slug, r->name, pspv, sizeof(pspv));
+        if (g_filter == 1) return ok;
+        if (g_filter == 3) return !ok;
+        if (!ok || bs_ver_is_zero(pspv) || bs_ver_is_zero(r->version)) return 0;
+        return bs_ver_cmp_str(r->version, pspv) > 0;
+    }
     b = badge_for(r->slug);
     if (g_filter == 1) return b != NULL;
     if (g_filter == 3) return b == NULL;
@@ -2373,7 +2499,8 @@ static int load_list_page(void)
     int usable = catalog_usable();
     int stale_session = 0;
 
-    if (!g_list_favs && g_cat == CAT_SEARCH && !g_search_online && have_catalog) {
+    if (!g_list_favs && g_cat == CAT_SEARCH && !g_search_online &&
+        g_plat != BS_PLAT_PSP && have_catalog) {
         local = local_build_page();
         if (local > 0) return g_row_count;
         if (local == 0) {
@@ -2392,7 +2519,8 @@ static int load_list_page(void)
             stale_session = 1;
     }
 
-    if (!g_list_favs && g_cat != CAT_SEARCH && have_catalog && usable && !stale_session) {
+    if (!g_list_favs && g_cat != CAT_SEARCH && g_cat < 6 && have_catalog &&
+        usable && !stale_session) {
         local = local_build_page();
         if (local == 0) set_msg("No matches in the offline catalog.");
         return g_row_count;
@@ -2400,10 +2528,10 @@ static int load_list_page(void)
     g_list_local = 0;
 
     if (g_cat == CAT_SEARCH) {
-        bs_url_search(url, sizeof(url), g_query, g_page);
+        bs_url_search_plat(url, sizeof(url), g_plat, g_query, g_page);
         snprintf(what, sizeof(what), "Searching \"%s\"", g_query);
     } else {
-        bs_url_category(url, sizeof(url), CAT_SLUGS[g_cat], g_page);
+        bs_url_category_plat(url, sizeof(url), g_plat, CAT_SLUGS[g_cat], g_page);
         snprintf(what, sizeof(what), "%s · page %d", CAT_NAMES[g_cat], g_page);
     }
     if (fetch_page_ui(url, stale_session ? -1L : BS_CACHE_TTL_LIST, what) != 0) {
@@ -2447,12 +2575,22 @@ static int load_list_page(void)
     return g_row_count;
 }
 
+static void open_psp(void)
+{
+    g_psp_sel = 0;
+    snprintf(g_crumb, sizeof(g_crumb), "PSP catalog");
+    snprintf(g_hint, sizeof(g_hint), "X Open   O Back   Move to pick a category");
+    g_screen = SCR_PSP;
+}
+
 static void open_list(int cat, const char *title)
 {
     int prev_screen = g_screen;
     char prev_crumb[200];
     copy_str(prev_crumb, sizeof(prev_crumb), g_crumb);
+    g_list_back = (prev_screen == SCR_PSP) ? SCR_PSP : SCR_HOME;
     g_cat = cat;
+    g_plat = cat >= CAT_PSP_NEW ? BS_PLAT_PSP : BS_PLAT_VITA;
     g_list_favs = 0;
     g_page = 1;
     g_list_sel = 0;
@@ -2467,7 +2605,7 @@ static void open_list(int cat, const char *title)
     }
 }
 
-static void open_search(const char *q)
+static void open_search_plat(const char *q, int plat)
 {
     int prev_screen = g_screen;
     char prev_crumb[200];
@@ -2475,18 +2613,26 @@ static void open_search(const char *q)
     snprintf(g_query, sizeof(g_query), "%s", q);
     g_cat = CAT_SEARCH;
     g_list_favs = 0;
-    g_search_online = 0;
+    g_search_online = (plat == BS_PLAT_PSP) ? 1 : 0;
     g_page = 1;
     g_list_sel = 0;
     g_scroll = 0;
     g_scroll_t = 0;
-    snprintf(g_crumb, sizeof(g_crumb), "Search: %s", q);
+    g_plat = plat;
+    g_list_back = (plat == BS_PLAT_PSP) ? SCR_PSP : SCR_HOME;
+    snprintf(g_crumb, sizeof(g_crumb),
+             plat == BS_PLAT_PSP ? "PSP search: %s" : "Search: %s", q);
     snprintf(g_hint, sizeof(g_hint), "X Open   O Back   L R Page   SQR Favorites   SEL Sort");
     g_screen = SCR_LIST;
     if (load_list_page() < 0 && g_ui_cancelled) {
         g_screen = prev_screen;
         copy_str(g_crumb, sizeof(g_crumb), prev_crumb);
     }
+}
+
+static void open_search(const char *q)
+{
+    open_search_plat(q, BS_PLAT_VITA);
 }
 
 static void shots_prefetch_all(void)
@@ -2509,17 +2655,19 @@ static void shots_enter(void)
     g_screen = SCR_SHOTS;
 }
 
-static int open_detail(const char *slug, const char *cat)
+static int open_detail(const char *slug, const char *cat, int plat)
 {
     char url[640];
     int prev_return = g_detail_return;
     char prev_crumb[200];
     copy_str(prev_crumb, sizeof(prev_crumb), g_crumb);
+    g_detail_plat = plat;
     g_detail_return = (g_screen == SCR_UPDATES) ? SCR_UPDATES : SCR_LIST;
     snprintf(g_slug, sizeof(g_slug), "%s", slug);
-    snprintf(g_detail_cat, sizeof(g_detail_cat), "%s", cat ? cat : "");
+    snprintf(g_detail_cat, sizeof(g_detail_cat), "%s",
+             plat == BS_PLAT_PSP ? "PSP" : (cat ? cat : ""));
     snprintf(g_crumb, sizeof(g_crumb), "App page");
-    bs_url_detail(url, sizeof(url), slug);
+    bs_url_detail_plat(url, sizeof(url), plat, slug);
     if (fetch_page_ui(url, BS_CACHE_TTL_DETAIL, "Loading app page") != 0) {
         g_detail_return = prev_return;
         copy_str(g_crumb, sizeof(g_crumb), prev_crumb);
@@ -2529,6 +2677,7 @@ static int open_detail(const char *slug, const char *cat)
         set_msg("Invalid app page.");
         return -1;
     }
+    g_det.plat = plat;
     g_detail_have = 1;
     {
         int idx = bs_index_find(g_index, g_index_n, slug);
@@ -2567,17 +2716,31 @@ static int open_detail(const char *slug, const char *cat)
                                         : "No release notes for this app.");
         {
             const BsSlugInst *bi = badge_for(slug);
+            char pver[24];
+            int psp_pend = 0;
+            const char *have = NULL;
+            pver[0] = 0;
+            if (plat == BS_PLAT_PSP &&
+                psp_installed_ver(slug, g_det.name, pver, sizeof(pver)) &&
+                !bs_ver_is_zero(pver) && !bs_ver_is_zero(g_det.version) &&
+                bs_ver_cmp_str(g_det.version, pver) > 0) {
+                psp_pend = 1;
+                have = pver;
+            }
             if (bi && !bs_ver_is_zero(bi->app_ver) &&
-                app_update_pending(slug, g_det.version)) {
+                app_update_pending(slug, g_det.version))
+                have = bi->app_ver;
+            if (have) {
                 char rel[4400];
                 copy_str(rel, sizeof(rel), g_release_text);
                 snprintf(g_release_text, sizeof(g_release_text),
                          "UPDATE · installed v%s -> latest v%s\n\n%s",
-                         bi->app_ver,
+                         have,
                          g_det.release_version[0] ? g_det.release_version
                                                   : g_det.version,
                          rel);
             }
+            (void)psp_pend;
         }
     }
     g_detail_tab = 0;
@@ -2597,22 +2760,77 @@ static int open_detail(const char *slug, const char *cat)
     return 0;
 }
 
-static void make_pkg_path(const BsDetail *det, const char *forced,
+static int path_ext_is(const char *path, const char *ext);
+
+static int det_url_ext(const char *url, char *ext, size_t cap)
+{
+    const char *q, *slash, *dot;
+    size_t len, i;
+    if (!url || !ext || cap < 8) return 0;
+    ext[0] = 0;
+    q = strpbrk(url, "?#");
+    len = q ? (size_t)(q - url) : strlen(url);
+    slash = NULL;
+    dot = NULL;
+    for (i = 0; i < len; i++) {
+        if (url[i] == '/') { slash = url + i; dot = NULL; }
+        else if (url[i] == '.' && slash) dot = url + i;
+    }
+    if (!dot) return 0;
+    len = (size_t)((url + len) - dot);
+    if (len < 2 || len >= cap) return 0;
+    memcpy(ext, dot, len);
+    ext[len] = 0;
+    if (strcasecmp(ext, ".pbp") == 0 || strcasecmp(ext, ".zip") == 0 ||
+        strcasecmp(ext, ".vpk") == 0 || strcasecmp(ext, ".pkg") == 0 ||
+        strcasecmp(ext, ".prx") == 0 || strcasecmp(ext, ".skprx") == 0 ||
+        strcasecmp(ext, ".suprx") == 0 || strcasecmp(ext, ".7z") == 0 ||
+        strcasecmp(ext, ".rar") == 0)
+        return 1;
+    ext[0] = 0;
+    return 0;
+}
+
+static void make_pkg_path(const BsDetail *det, const char *slug,
                           char *fname, size_t fc, char *part, size_t pc,
                           char *finalp, size_t fic)
 {
     char base[224];
     char safe[224];
+    char psp_buf[160];
     size_t len;
-    const char *src = det->filename[0] ? det->filename : (forced && forced[0] ? forced : det->name);
+    const char *src;
+
+    psp_buf[0] = 0;
+    if (det->plat == BS_PLAT_PSP && slug && slug[0] &&
+        (!det->filename[0] ||
+         strcasecmp(det->filename, "EBOOT.PBP") == 0 ||
+         strcasecmp(det->filename, "download") == 0)) {
+        char ext[16];
+        ext[0] = 0;
+        if (path_ext_is(det->filename, ".pbp")) snprintf(ext, sizeof(ext), ".pbp");
+        else if (path_ext_is(det->filename, ".zip")) snprintf(ext, sizeof(ext), ".zip");
+        else if (path_ext_is(det->filename, ".prx")) snprintf(ext, sizeof(ext), ".prx");
+        else if (!det_url_ext(det->dl_url, ext, sizeof(ext))) {
+            if (req_has_ci(det->format, "zip")) snprintf(ext, sizeof(ext), ".zip");
+            else snprintf(ext, sizeof(ext), ".pbp");
+        }
+        snprintf(psp_buf, sizeof(psp_buf), "%s%s", slug, ext);
+        src = psp_buf;
+    } else {
+        src = det->filename[0] ? det->filename : (slug && slug[0] ? slug : det->name);
+    }
 
     bs_sanitize_filename(src, safe, sizeof(safe));
     snprintf(base, sizeof(base), "%s", safe);
     len = strlen(base);
-    if (len < 4 || (strcasecmp(base + len - 4, ".vpk") != 0 &&
-                    strcasecmp(base + len - 4, ".pkg") != 0 &&
-                    strcasecmp(base + len - 4, ".zip") != 0)) {
-        snprintf(base + len, sizeof(base) - len, ".vpk");
+    if (len < 4 || (!path_ext_is(base, ".vpk") && !path_ext_is(base, ".pkg") &&
+                    !path_ext_is(base, ".zip") && !path_ext_is(base, ".pbp") &&
+                    !path_ext_is(base, ".7z") && !path_ext_is(base, ".rar") &&
+                    !path_ext_is(base, ".prx") && !path_ext_is(base, ".skprx") &&
+                    !path_ext_is(base, ".suprx"))) {
+        snprintf(base + len, sizeof(base) - len,
+                 det->plat == BS_PLAT_PSP ? ".pbp" : ".vpk");
     }
     snprintf(fname, fc, "%s", base);
     snprintf(part, pc, "%s/%s.part", BS_PACKAGES_DIR, base);
@@ -2789,7 +3007,7 @@ static void pin_record_installed(const char *path, const char *title_id)
                          sfo_ver, sizeof(sfo_ver), NULL, 0) != 0)
         sfo_ver[0] = 0;
     if (bs_pins_set_ver(g_pins, &g_pin_n, BS_PINS_MAX, title_id, slug,
-                        name ? name : slug, ver, sfo_ver) == 0)
+                        name ? name : slug, ver, sfo_ver, BS_PLAT_VITA) == 0)
         bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
 }
 
@@ -3096,35 +3314,154 @@ static void psp_mkdirs(void)
     sceIoMkdir(BS_PSP_GAME_DIR, 0777);
 }
 
-static void psp_folder_name(const char *path, char *out, size_t cap)
+static void psp_rmdir_iter(const char *root)
 {
-    const char *base = strrchr(path, '/');
-    size_t i, n = 0;
-    base = base ? base + 1 : path;
-    for (i = 0; base[i] && n + 1 < cap; i++) {
-        char c = base[i];
+    struct stat rst;
+    char **paths = NULL;
+    unsigned char *dirs = NULL;
+    int count = 0, cap = 64, head = 0, i;
+
+    if (!root || !root[0] || stat(root, &rst) != 0) return;
+    if (!S_ISDIR(rst.st_mode)) {
+        remove(root);
+        return;
+    }
+    paths = (char **)calloc((size_t)cap, sizeof(char *));
+    dirs = (unsigned char *)calloc((size_t)cap, 1);
+    if (!paths || !dirs) {
+        free(paths);
+        free(dirs);
+        return;
+    }
+    paths[0] = strdup(root);
+    dirs[0] = 1;
+    if (!paths[0]) {
+        free(paths);
+        free(dirs);
+        return;
+    }
+    count = 1;
+    while (head < count) {
+        int idx = head++;
+        DIR *d;
+        struct dirent *de;
+        if (!dirs[idx]) continue;
+        d = opendir(paths[idx]);
+        if (!d) continue;
+        while ((de = readdir(d)) != NULL) {
+            char child[512];
+            struct stat st;
+            if (de->d_name[0] == '.' &&
+                (de->d_name[1] == 0 ||
+                 (de->d_name[1] == '.' && de->d_name[2] == 0)))
+                continue;
+            if (count >= 4096) break;
+            if (snprintf(child, sizeof(child), "%s/%s", paths[idx], de->d_name) >= (int)sizeof(child))
+                continue;
+            if (stat(child, &st) != 0) continue;
+            if (count >= cap) {
+                int ncap = cap * 2;
+                char **np;
+                unsigned char *nd;
+                if (ncap > 4096) ncap = 4096;
+                if (count >= ncap) break;
+                np = (char **)realloc(paths, (size_t)ncap * sizeof(char *));
+                nd = (unsigned char *)realloc(dirs, (size_t)ncap);
+                if (!np || !nd) {
+                    if (np) paths = np;
+                    if (nd) dirs = nd;
+                    break;
+                }
+                paths = np;
+                dirs = nd;
+                cap = ncap;
+            }
+            paths[count] = strdup(child);
+            if (!paths[count]) break;
+            dirs[count] = S_ISDIR(st.st_mode) ? 1 : 0;
+            count++;
+        }
+        closedir(d);
+    }
+    for (i = count - 1; i >= 0; i--) {
+        if (!dirs[i]) remove(paths[i]);
+    }
+    for (i = count - 1; i >= 0; i--) {
+        if (dirs[i]) sceIoRmdir(paths[i]);
+        free(paths[i]);
+    }
+    free(paths);
+    free(dirs);
+}
+
+static void psp_clean_folder(const char *in, char *out, size_t cap)
+{
+    size_t i, n = 0, lim = cap > 37 ? 37 : cap;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    for (i = 0; in && in[i] && n + 1 < lim; i++) {
+        char c = in[i];
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+            (c >= '0' && c <= '9') || c == '-' || c == '_')
             out[n++] = c;
-        else if (c == ' ')
+        else if (c == ' ' || c == '.')
             out[n++] = '_';
     }
     out[n] = 0;
-    if (n > 4 && (strcasecmp(out + n - 4, ".pbp") == 0 ||
-                  strcasecmp(out + n - 4, ".zip") == 0))
-        out[n - 4] = 0;
     if (!out[0]) snprintf(out, cap, "PSPGAME");
 }
 
-static int psp_install_pbp(const char *path, const char *label)
+static void psp_folder_name(const char *path, char *out, size_t cap)
 {
-    char folder[96], dir[300], dst[340];
+    char tmp[128];
+    const char *base = strrchr(path, '/');
+    size_t len;
+    base = base ? base + 1 : path;
+    copy_str(tmp, sizeof(tmp), base);
+    len = strlen(tmp);
+    if (len > 4 && (strcasecmp(tmp + len - 4, ".pbp") == 0 ||
+                    strcasecmp(tmp + len - 4, ".zip") == 0))
+        tmp[len - 4] = 0;
+    psp_clean_folder(tmp, out, cap);
+}
+
+static void mark_hist_installed_path(const char *path)
+{
+    int i, changed = 0;
+    if (!path || !path[0]) return;
+    for (i = 0; i < g_hist_n; i++) {
+        if (g_hist[i].path[0] && strcmp(g_hist[i].path, path) == 0) {
+            if (g_hist[i].status != HIST_INSTALLED) {
+                g_hist[i].status = HIST_INSTALLED;
+                changed = 1;
+            }
+            break;
+        }
+    }
+    if (changed) bs_hist_save(BS_HIST_PATH, g_hist, g_hist_n);
+}
+
+static int psp_install_pbp(const char *path, const char *label, const char *hint)
+{
+    char folder[40], dir[300], dst[340];
     struct stat st;
     long long freeb;
+    unsigned char magic[4];
+    FILE *mf;
     if (stat(path, &st) != 0) {
         set_msg("PSP file not found.");
         return -1;
     }
+    mf = fopen(path, "rb");
+    if (!mf || fread(magic, 1, 4, mf) != 4 ||
+        magic[0] != 0x00 || magic[1] != 'P' || magic[2] != 'B' || magic[3] != 'P') {
+        if (mf) fclose(mf);
+        set_msg("File is not a valid PSP EBOOT.PBP.");
+        toast("Invalid PBP file", label);
+        bs_log_write("PSP", "invalid pbp magic %s", path);
+        return -1;
+    }
+    fclose(mf);
     freeb = bs_free_space("ux0:");
     if (freeb >= 0 && freeb < (long long)st.st_size + 8LL * 1024 * 1024) {
         char nb[48], fb[48];
@@ -3134,7 +3471,8 @@ static int psp_install_pbp(const char *path, const char *label)
         toast("Storage full", nb);
         return -1;
     }
-    psp_folder_name(path, folder, sizeof(folder));
+    psp_folder_slug(hint, folder, sizeof(folder));
+    if (!folder[0]) psp_folder_name(path, folder, sizeof(folder));
     psp_mkdirs();
     snprintf(dir, sizeof(dir), "%s/%s", BS_PSP_GAME_DIR, folder);
     mkdir(dir, 0777);
@@ -3148,6 +3486,8 @@ static int psp_install_pbp(const char *path, const char *label)
         return -1;
     }
     bs_log_write("PSP", "installed %s -> %s", path, dst);
+    mark_hist_installed_path(path);
+    psp_scan_installed();
     toast("PSP game installed", folder);
     set_msg("Installed in %s. Open it from Adrenaline or ePSP.", dir);
     return 0;
@@ -3155,12 +3495,19 @@ static int psp_install_pbp(const char *path, const char *label)
 
 static int psp_install_zip(const char *path, const char *label)
 {
-    char pdir[256], folder[96], target[340];
+    char pdir[256], folder[40], target[340];
     int single = 0, rc;
     long long need = 0, freeb;
     DataExtract d;
+    size_t i, plen;
+
     rc = zip_has_pbp(path, pdir, sizeof(pdir), &single);
     if (rc <= 0) return 0;
+    for (i = 0; pdir[i]; i++)
+        if (pdir[i] == '\\') pdir[i] = '/';
+    plen = strlen(pdir);
+    while (plen > 0 && pdir[plen - 1] == '/') pdir[--plen] = 0;
+
     zip_uncompressed_size(path, &need);
     freeb = bs_free_space("ux0:");
     if (freeb >= 0 && freeb < need + 8LL * 1024 * 1024) {
@@ -3177,12 +3524,42 @@ static int psp_install_zip(const char *path, const char *label)
         snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
         mkdir(target, 0777);
         sceIoMkdir(target, 0777);
-    } else {
+        d.n = 0;
+        frame_loading("Installing PSP game");
+        rc = zip_extract(path, target, data_extract_cb, &d);
+    } else if (single && !strchr(pdir, '/') && plen <= 48) {
         snprintf(target, sizeof(target), "%s", BS_PSP_GAME_DIR);
+        d.n = 0;
+        frame_loading("Installing PSP game");
+        rc = zip_extract(path, target, data_extract_cb, &d);
+    } else {
+        const char *stage = "ux0:ptmp/psp";
+        const char *leaf = strrchr(pdir, '/');
+        char src_dir[512], eb[540];
+        struct stat st;
+        leaf = leaf ? leaf + 1 : pdir;
+        psp_clean_folder(leaf, folder, sizeof(folder));
+        mkdir("ux0:ptmp", 0777);
+        sceIoMkdir("ux0:ptmp", 0777);
+        psp_rmdir_iter(stage);
+        mkdir(stage, 0777);
+        sceIoMkdir(stage, 0777);
+        d.n = 0;
+        frame_loading("Installing PSP game");
+        rc = zip_extract(path, stage, data_extract_cb, &d);
+        if (rc == 0) {
+            if (snprintf(src_dir, sizeof(src_dir), "%s/%s", stage, pdir) >= (int)sizeof(src_dir) ||
+                snprintf(eb, sizeof(eb), "%s/EBOOT.PBP", src_dir) >= (int)sizeof(eb) ||
+                stat(eb, &st) != 0) {
+                rc = -10;
+            } else {
+                snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
+                psp_rmdir_iter(target);
+                if (sceIoRename(src_dir, target) < 0) rc = -11;
+            }
+        }
+        psp_rmdir_iter(stage);
     }
-    d.n = 0;
-    frame_loading("Installing PSP game");
-    rc = zip_extract(path, target, data_extract_cb, &d);
     if (rc != 0) {
         set_msg("PSP extraction failed (%d).", rc);
         toast("PSP install failed", label);
@@ -3190,6 +3567,8 @@ static int psp_install_zip(const char *path, const char *label)
         return -1;
     }
     bs_log_write("PSP", "zip installed %s -> %s", path, target);
+    mark_hist_installed_path(path);
+    psp_scan_installed();
     toast("PSP game installed", label);
     set_msg("PSP game extracted to %s.", target);
     return 1;
@@ -3266,6 +3645,13 @@ static int detail_is_zip(const BsDetail *det)
            req_has_ci(det->format, "data");
 }
 
+static int detail_is_pbp(const BsDetail *det)
+{
+    if (!det) return 0;
+    return det->plat == BS_PLAT_PSP || req_ends_with_ci(det->filename, ".pbp") ||
+           req_has_ci(det->format, "pbp");
+}
+
 static long long detail_need_space(const BsDetail *det, const char *part_path)
 {
     struct stat st;
@@ -3278,6 +3664,8 @@ static long long detail_need_space(const BsDetail *det, const char *part_path)
     if (rem < 0) rem = 0;
     if (detail_is_vpk(det) || detail_is_zip(det))
         extra = (det->size_bytes * 12LL) / 10LL;
+    else if (detail_is_pbp(det))
+        extra = det->size_bytes;
     return rem + extra + BS_DL_SPACE_RESERVE;
 }
 
@@ -3354,13 +3742,27 @@ static int start_download(const BsDetail *det, const char *forced_name, int ask,
         set_msg("Download unavailable for this app.");
         return -1;
     }
+    make_pkg_path(det, slug, fname, sizeof(fname), part, sizeof(part),
+                  finalp, sizeof(finalp));
+    if (path_ext_is(finalp, ".pbp") && det->sha256[0]) {
+        char local_sha[65];
+        local_sha[0] = 0;
+        if (file_already_have(finalp, det->sha256) ||
+            (bs_sha256_file(finalp, local_sha) == 0 &&
+             strcasecmp(local_sha, det->sha256) == 0)) {
+            set_msg("Same .pbp already in %s. Installing the local copy.",
+                    BS_PACKAGES_DIR);
+            if (psp_install_pbp(finalp, fname, slug) == 0)
+                set_msg("Installed from %s (same SHA-256). No download needed.",
+                        BS_PACKAGES_DIR);
+            return 0;
+        }
+    }
     if (net_ensure() != 0) return -1;
     if (!bs_dir_exists(BS_PACKAGES_DIR)) {
         mkdir(BS_PACKAGES_DIR, 0777);
         sceIoMkdir(BS_PACKAGES_DIR, 0777);
     }
-    make_pkg_path(det, forced_name, fname, sizeof(fname), part, sizeof(part),
-                  finalp, sizeof(finalp));
     if (!space_check(det, part)) {
         refresh_packages();
         return -1;
@@ -3435,7 +3837,8 @@ static int download_one(const BsDetail *det, const char *forced_name, int ask)
         mkdir(BS_PACKAGES_DIR, 0777);
         sceIoMkdir(BS_PACKAGES_DIR, 0777);
     }
-    make_pkg_path(det, forced_name, fname, sizeof(fname), part, sizeof(part), finalp, sizeof(finalp));
+    make_pkg_path(det, (forced_name && forced_name[0]) ? forced_name : g_slug,
+                  fname, sizeof(fname), part, sizeof(part), finalp, sizeof(finalp));
     if (!space_check(det, part)) {
         refresh_packages();
         return -1;
@@ -3548,10 +3951,15 @@ static int download_one(const BsDetail *det, const char *forced_name, int ask)
             set_msg("Installing downloaded package...");
             install_pkg_file(finalp, fname, &keep, 1);
         } else if (path_ext_is(finalp, ".pbp")) {
-            psp_install_pbp(finalp, fname);
+            psp_install_pbp(finalp, fname, g_slug);
         } else if (path_ext_is(finalp, ".zip")) {
-            if (psp_install_zip(finalp, fname) == 0)
-                data_prompt_open(finalp, fname);
+            int pz = psp_install_zip(finalp, fname);
+            if (pz == 0) {
+                if (det->plat == BS_PLAT_PSP)
+                    set_msg("Saved to %s (PSP archive without EBOOT.PBP).", finalp);
+                else
+                    data_prompt_open(finalp, fname);
+            }
         } else {
             set_msg("Saved to %s · use Packages to install.", finalp);
         }
@@ -3559,17 +3967,18 @@ static int download_one(const BsDetail *det, const char *forced_name, int ask)
     return BS_DL_OK;
 }
 
-static int download_slug(const char *slug)
+static int download_slug(const char *slug, int plat)
 {
     static BsDetail tmp;
     char url[640];
 
-    bs_url_detail(url, sizeof(url), slug);
+    bs_url_detail_plat(url, sizeof(url), plat, slug);
     if (fetch_page_ui(url, -1, "Loading package") != 0) return -1;
     if (bs_parse_detail(g_html, &tmp) != 0) {
         set_msg("Invalid app page.");
         return -1;
     }
+    tmp.plat = plat;
     if (tmp.icon[0]) icon_get(tmp.icon);
     return start_download(&tmp, NULL, 1, DLK_SINGLE, slug);
 }
@@ -3596,12 +4005,13 @@ static int queue_prepare(int idx)
     q = &g_queue[idx];
     if (q->det.dl_url[0]) return 0;
     if (!q->slug[0]) return -1;
-    bs_url_detail(url, sizeof(url), q->slug);
+    bs_url_detail_plat(url, sizeof(url), q->det.plat, q->slug);
     if (fetch_page_ui(url, -1, "Loading package") != 0) return -1;
     if (bs_parse_detail(g_html, &tmp) != 0) {
         set_msg("Invalid app page.");
         return -1;
     }
+    tmp.plat = q->det.plat;
     q->det = tmp;
     if (tmp.icon[0]) icon_get(tmp.icon);
     return 0;
@@ -3749,6 +4159,7 @@ static void bg_finish(void)
         copy_str(hi.dl_url, sizeof(hi.dl_url), j->det.dl_url);
         copy_str(hi.format, sizeof(hi.format), j->det.format);
         copy_str(hi.path, sizeof(hi.path), j->finalp);
+        hi.plat = j->det.plat;
         if (rc == BS_DL_OK && stat(j->finalp, &st) == 0) sz = (long long)st.st_size;
         hi.size_bytes = sz;
         if (hi.size_bytes > 0 && !hi.size_text[0])
@@ -3785,13 +4196,18 @@ static void bg_finish(void)
             set_msg("Installing downloaded package...");
             install_pkg_file(j->finalp, j->file, &keep, 0);
         } else if (path_ext_is(j->finalp, ".pbp")) {
-            psp_install_pbp(j->finalp, j->file);
+            psp_install_pbp(j->finalp, j->file, j->slug);
         } else if (path_ext_is(j->finalp, ".zip")) {
-            if (psp_install_zip(j->finalp, j->file) == 0) {
-                data_prompt_open(j->finalp, j->file);
-                if (g_data_prompt) {
-                    g_data_pending_queue = (j->kind == DLK_QUEUE && g_queue_running) ? 1 : 0;
-                    return;
+            int pz = psp_install_zip(j->finalp, j->file);
+            if (pz == 0) {
+                if (j->det.plat == BS_PLAT_PSP) {
+                    set_msg("Saved to %s (PSP archive without EBOOT.PBP).", j->finalp);
+                } else {
+                    data_prompt_open(j->finalp, j->file);
+                    if (g_data_prompt) {
+                        g_data_pending_queue = (j->kind == DLK_QUEUE && g_queue_running) ? 1 : 0;
+                        return;
+                    }
                 }
             }
         } else {
@@ -4369,26 +4785,29 @@ static void catalog_probe_poll(void)
 static int boot_worker(SceSize args, void *argp)
 {
     int c;
+    int got_any = 0;
     (void)args;
     (void)argp;
     if (!g_boot_rows) {
         g_boot_state = 3;
-        return 0;
+        goto out;
     }
     g_boot_step = 0;
     g_boot_prog = 0.08f;
-    bs_net_init_cancel(BS_CA_PATH, &g_boot_cancel);
+    if (bs_net_init_cancel(BS_CA_PATH, &g_boot_cancel) < 0)
+        bs_log_write("BOOT", "net init failed/cancelled");
     if (g_boot_cancel) {
         __sync_synchronize();
         g_boot_state = 3;
-        return 0;
+        goto out;
     }
     if (!bs_net_connected()) {
         g_boot_offline = 1;
         g_boot_prog = 1.0f;
+        bs_log_write("BOOT", "offline at startup");
         __sync_synchronize();
         g_boot_state = 3;
-        return 0;
+        goto out;
     }
     g_boot_prog = 0.16f;
     for (c = 0; c < 6 && !g_boot_cancel; c++) {
@@ -4407,6 +4826,7 @@ static int boot_worker(SceSize args, void *argp)
                 buf[len] = 0;
                 n = bs_parse_list((char *)buf, g_boot_rows + c * BS_MAX_ROWS, BS_MAX_ROWS);
                 g_boot_got[c] = n > 0 ? n : 0;
+                if (g_boot_got[c] > 0) got_any += g_boot_got[c];
             }
         }
         free(buf);
@@ -4414,8 +4834,10 @@ static int boot_worker(SceSize args, void *argp)
     }
     g_boot_step = 7;
     g_boot_prog = 1.0f;
+    bs_log_write("BOOT", "worker done cancel=%d rows=%d", (int)g_boot_cancel, got_any);
     __sync_synchronize();
     g_boot_state = g_boot_cancel ? 3 : 2;
+out:
     bs_net_thread_cleanup();
     return 0;
 }
@@ -4465,8 +4887,8 @@ static void boot_poll(void)
     int merged = 0;
     int st = g_boot_state;
 
-    if (bs_net_ready()) net_ensure_mode(0);
     if (st != 2 && st != 3) return;
+    if (bs_net_ready()) net_ensure_mode(0);
     __sync_synchronize();
     g_boot_state = 0;
     if (g_boot_tid >= 0) {
@@ -4538,7 +4960,7 @@ static void handle_boot(void)
 
 static void draw_boot(void)
 {
-    static const char *const steps[8] = {
+    static const char *const steps[9] = {
         "Connecting to Wi-Fi...",
         "Updating New Releases (1/6)...",
         "Updating Apps (2/6)...",
@@ -4546,7 +4968,8 @@ static void draw_boot(void)
         "Updating Emulators (4/6)...",
         "Updating Plugins (5/6)...",
         "Updating Dev Tools (6/6)...",
-        "Finalizing catalog..."
+        "Finalizing catalog...",
+        "Scanning installed apps..."
     };
     float x = 190.0f, y = 122.0f, w = 580.0f, h = 292.0f;
     float tgt = g_boot_prog;
@@ -4556,7 +4979,7 @@ static void draw_boot(void)
     char vb[48], pb[16], sb[96];
 
     if (st < 0) st = 0;
-    if (st > 7) st = 7;
+    if (st > 8) st = 8;
     if (tgt < 0.0f) tgt = 0.0f;
     if (tgt > 1.0f) tgt = 1.0f;
     g_boot_disp_prog += (tgt - g_boot_disp_prog) * 0.22f;
@@ -4610,15 +5033,16 @@ static void open_updates(void)
     home_badges_refresh();
 }
 
-static void fav_toggle(const char *slug, const char *name, const char *ver)
+static void fav_toggle(const char *slug, const char *name, const char *ver,
+                       int plat)
 {
-    int idx = bs_favs_find(g_favs, g_fav_n, slug);
+    int idx = bs_favs_find(g_favs, g_fav_n, slug, plat);
     if (idx >= 0) {
         bs_favs_remove(g_favs, &g_fav_n, idx);
         bs_favs_save(BS_FAVS_PATH, g_favs, g_fav_n);
         toast("Removed from favorites", name);
     } else {
-        if (bs_favs_add(g_favs, &g_fav_n, slug, name, ver) == 0) {
+        if (bs_favs_add(g_favs, &g_fav_n, slug, name, ver, plat) == 0) {
             bs_favs_save(BS_FAVS_PATH, g_favs, g_fav_n);
             toast("Added to favorites", name);
         } else set_msg("Favorites full (max %d).", BS_FAVS_MAX);
@@ -4635,6 +5059,7 @@ static int favs_to_rows(void)
         copy_str(r->slug, sizeof(r->slug), g_favs[i].slug);
         copy_str(r->name, sizeof(r->name), g_favs[i].name);
         copy_str(r->version, sizeof(r->version), g_favs[i].version);
+        r->plat = g_favs[i].plat;
         snprintf(r->category, sizeof(r->category), "Favorite");
     }
         apply_filter();
@@ -4652,7 +5077,7 @@ static void draw_home(void)
     char sub[96];
     char badge[32];
     float x0 = 26.0f, y0 = 122.0f;
-    float cw = 288.0f, ch = 76.0f;
+    float cw = 216.0f, ch = 76.0f;
     float gx = 14.0f, gy = 10.0f;
 
     draw_bg();
@@ -4661,15 +5086,15 @@ static void draw_home(void)
     ui_text_bold(26, 86, 21.0f, C_INK, "What do you want to do?");
     ui_text(26, 105, 10.5f, C_MUTED, "Brewology catalog for PS Vita");
 
-    for (i = 0; i < 12; i++) {
-        int col = i % 3;
-        int row = i / 3;
+    for (i = 0; i < HOME_COUNT; i++) {
+        int col = i % 4;
+        int row = i / 4;
         float x = x0 + col * (cw + gx);
         float y = y0 + row * (ch + gy);
         int sel = (i == g_home_sel_value);
         const char *s = HOME[i].sub;
         unsigned int badge_col = 0;
-        float title_maxw = cw - 72.0f;
+        float title_maxw = cw - 68.0f;
         badge[0] = 0;
 
         if (i == 0 && g_home_new_count > 0) {
@@ -4717,10 +5142,149 @@ static void draw_home(void)
             if (title_maxw < 60.0f) title_maxw = 60.0f;
         }
         ui_text_clip_bold(x + 60, y + 30, title_maxw, 14.0f, C_INK, HOME[i].label);
-        ui_text_clip(x + 60, y + 48, cw - 72, 10.0f, C_FAINT, s);
+        ui_text_clip(x + 60, y + 48, cw - 68, 10.0f, C_FAINT, s);
     }
 
     draw_footer_search();
+}
+
+static const int PSP_CATS[6] = {
+    CAT_PSP_NEW, CAT_PSP_GAMES, CAT_PSP_APPS, CAT_PSP_EMU, CAT_PSP_PLUG,
+    CAT_PSP_TOOLS
+};
+
+static const char *PSP_SUBS[6] = {
+    "Latest PSP homebrew", "Games and ports", "Utilities",
+    "Emulators", "Plugins", "Tools"
+};
+
+static const TouchHint FOOT_PSP[2] = {
+    {"X", "Open", C_ACCENT, 18.0f, SCE_CTRL_CROSS},
+    {"O", "Back", C_HOT, 0.0f, SCE_CTRL_CIRCLE}
+};
+
+static const TouchHint FOOT_PSPB[2] = {
+    {"X", "Install", C_ACCENT, 18.0f, SCE_CTRL_CROSS},
+    {"O", "Back", C_HOT, 0.0f, SCE_CTRL_CIRCLE}
+};
+
+static void psp_local_build(void)
+{
+    int i;
+    refresh_packages();
+    g_pspb_n = 0;
+    for (i = 0; i < g_pkg_n; i++) {
+        if (g_pkgs[i].kind == 3 && !g_pkgs[i].is_part)
+            g_pspb_map[g_pspb_n++] = i;
+    }
+    if (g_pspb_sel >= g_pspb_n) g_pspb_sel = g_pspb_n ? g_pspb_n - 1 : 0;
+}
+
+static void open_psp_local(void)
+{
+    psp_local_build();
+    if (g_pspb_n == 0) {
+        set_msg("No .pbp files in %s.", BS_PACKAGES_DIR);
+        return;
+    }
+    g_pspb_sel = 0;
+    snprintf(g_crumb, sizeof(g_crumb), "PSP · local files");
+    snprintf(g_hint, sizeof(g_hint), "X Install   O Back");
+    g_screen = SCR_PSPB;
+}
+
+static void draw_psp(void)
+{
+    int i;
+    float x0 = 26.0f, y0 = 150.0f;
+    float cw = 288.0f, ch = 86.0f;
+    float gx = 14.0f, gy = 12.0f;
+
+    draw_bg();
+    draw_header();
+    ui_text_bold(26, 92, 21.0f, C_INK, "PSP homebrew");
+    ui_text(26, 112, 10.5f, C_MUTED,
+            "Brewology PSP catalog · installs to ux0:pspemu/PSP/GAME");
+
+    for (i = 0; i < 7; i++) {
+        int col = i % 3;
+        int row = i / 3;
+        float x = x0 + col * (cw + gx);
+        float y = y0 + row * (ch + gy);
+        int sel = (i == g_psp_sel);
+        int icon = ICON_FOLDER;
+        const char *title = "Install local .pbp";
+        const char *sub = "From ux0:pkgs · no network";
+        if (i < 6) {
+            int cat = PSP_CATS[i];
+            icon = CAT_ICONS[cat];
+            title = CAT_NAMES[cat] + 4;
+            sub = PSP_SUBS[i];
+        }
+        ui_round_rect(x, y, cw, ch, 12.0f, sel ? C_CARD_HI : C_CARD);
+        if (sel) ui_round_border(x, y, cw, ch, 12.0f, 1.5f, C_ACCENT, C_CARD_HI);
+        ui_round_rect(x + 14, y + 23, 40, 40, 10.0f, C_PANEL2);
+        ui_icon(icon, x + 23, y + 32, 22, C_ACCENT);
+        ui_text_clip_bold(x + 64, y + 31, cw - 80, 14.0f, C_INK, title);
+        ui_text_clip(x + 64, y + 51, cw - 80, 10.0f, C_FAINT, sub);
+    }
+
+    footer_draw_items(FOOT_PSP, 2);
+}
+
+static void draw_pspb(void)
+{
+    int i, visible = 6;
+    float y = 118.0f;
+
+    draw_bg();
+    draw_header();
+    ui_text_bold(26, 86, 19.0f, C_INK, "Local PSP games");
+    {
+        char b[160];
+        snprintf(b, sizeof(b), "%d .pbp file(s) in %s · installs without network",
+                 g_pspb_n, BS_PACKAGES_DIR);
+        ui_text(26, 104, 10.0f, C_MUTED, b);
+    }
+
+    for (i = 0; i < visible; i++) {
+        int idx = g_pspb_sel / visible * visible + i;
+        float ry = y + i * 62.0f;
+        BsPkgFile *p;
+        char sz[48];
+        char when[32];
+        if (idx >= g_pspb_n) break;
+        p = &g_pkgs[g_pspb_map[idx]];
+        ui_round_rect(22, ry, 916, 56, 10.0f, idx == g_pspb_sel ? C_CARD_HI : C_CARD);
+        if (idx == g_pspb_sel)
+            ui_round_border(22, ry, 916, 56, 10.0f, 1.4f, C_ACCENT, C_CARD_HI);
+        ui_round_rect(36, ry + 10, 36, 36, 9.0f, C_PANEL2);
+        ui_icon(ICON_FOLDER, 42, ry + 16, 24, C_CYAN);
+        ui_text_clip_bold(82, ry + 18, 700, 13.0f, C_INK,
+                          p->title[0] ? p->title : p->name);
+        bs_format_size(p->size, sz, sizeof(sz));
+        ui_text_right(922, ry + 20, 10.5f, C_ACCENT, sz);
+        {
+            time_t t = (time_t)p->mtime;
+            struct tm tmbuf;
+            struct tm *tmv = localtime_r(&t, &tmbuf);
+            if (tmv)
+                snprintf(when, sizeof(when), "%02d/%02d %02d:%02d",
+                         tmv->tm_mday, tmv->tm_mon + 1, tmv->tm_hour, tmv->tm_min);
+            else snprintf(when, sizeof(when), "-");
+        }
+        {
+            char meta[240];
+            snprintf(meta, sizeof(meta), "%s · %s", p->name, when);
+            ui_text_clip(82, ry + 36, 760, 9.5f, C_FAINT, meta);
+        }
+    }
+    if (g_pspb_n == 0) {
+        ui_text_center_bold(UI_W / 2, 250, 17.0f, C_MUTED, "No .pbp files");
+        ui_text_center(UI_W / 2, 274, 10.5f, C_FAINT, "Put a .pbp file in ux0:pkgs");
+    }
+
+    footer_draw_items(FOOT_PSPB, 2);
 }
 
 
@@ -4790,7 +5354,7 @@ static void draw_list(void)
         float mw = 0.0f;
         float tw;
         char line[160];
-        if (g_cat == CAT_SEARCH && !g_list_favs) {
+        if (g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP) {
             mname = g_search_online ? "Catalog" : "Web";
             mcol = g_search_online ? C_HOT : C_GOOD;
         } else if (g_cat == CAT_NEW && !g_list_favs && g_home_new_count > 0) {
@@ -4836,6 +5400,9 @@ static void draw_list(void)
         BsRow *r = &g_rows[i];
         int sel = (i == g_list_sel);
         const BsSlugInst *b;
+        int psp_ok;
+        int psp_upd;
+        char pspv[24];
         char meta[220];
         char ver[40];
 
@@ -4850,14 +5417,21 @@ static void draw_list(void)
             vita2d_texture *t = icon_get(r->icon);
             if (t) ui_texture(t, 36, ry + 9, 36, 36, C_WHITE);
             else ui_icon(ICON_GRID, 42, ry + 15, 24, C_FAINT);
-        } else ui_icon(CAT_ICONS[g_cat >= 0 && g_cat < 6 ? g_cat : 0], 42, ry + 15, 24, C_FAINT);
+        } else ui_icon(CAT_ICONS[g_cat >= 0 && g_cat < CAT_COUNT ? g_cat : 0], 42, ry + 15, 24, C_FAINT);
 
         bs_version_text(r->version, ver, sizeof(ver));
-        b = badge_for(r->slug);
+        b = r->plat == BS_PLAT_VITA ? badge_for(r->slug) : NULL;
+        pspv[0] = 0;
+        psp_ok = r->plat == BS_PLAT_PSP &&
+                 psp_installed_ver(r->slug, r->name, pspv, sizeof(pspv));
         {
             int has_ver = b && !bs_ver_is_zero(b->app_ver);
             int upd = has_ver && !bs_ver_is_zero(r->version) &&
                       bs_ver_cmp_str(r->version, b->app_ver) > 0;
+            psp_upd = !upd && psp_ok && !bs_ver_is_zero(pspv) &&
+                      !bs_ver_is_zero(r->version) &&
+                      bs_ver_cmp_str(r->version, pspv) > 0;
+            if (psp_upd) upd = 1;
             if (b) {
                 if (has_ver)
                     snprintf(meta, sizeof(meta), "%s · installed v%s",
@@ -4865,15 +5439,19 @@ static void draw_list(void)
                 else
                     snprintf(meta, sizeof(meta), "%s · installed",
                              r->author[0] ? r->author : "Brewology");
-            } else if (r->author[0])
+            } else if (psp_ok)
+                snprintf(meta, sizeof(meta), !bs_ver_is_zero(pspv) ?
+                         "%s · installed v%s" : "%s · installed",
+                         r->author[0] ? r->author : "Brewology", pspv);
+            else if (r->author[0])
                 snprintf(meta, sizeof(meta), "%s · %s", r->author, r->category[0] ? r->category : "Homebrew");
             else snprintf(meta, sizeof(meta), "%s", r->category[0] ? r->category : "Homebrew");
 
             ui_text_clip_bold(82, ry + 24, 560, 14.0f, C_INK, r->name[0] ? r->name : r->slug);
             ui_text_clip(82, ry + 41, 550, 10.0f, C_FAINT, meta);
-            if (ver[0]) ui_text_right(922, ry + 23, 11.5f, upd ? C_CYAN : (b ? C_GOOD : C_MUTED), ver);
-            if (!b && r->downloads[0]) ui_text_right(922, ry + 41, 9.5f, C_FAINT, r->downloads);
-            if (b) {
+            if (ver[0]) ui_text_right(922, ry + 23, 11.5f, upd ? C_CYAN : (b || psp_ok ? C_GOOD : C_MUTED), ver);
+            if (!b && !psp_ok && r->downloads[0]) ui_text_right(922, ry + 41, 9.5f, C_FAINT, r->downloads);
+            if (b || psp_ok) {
                 ui_dot(910, ry + 40, 3.0f, upd ? C_CYAN : C_GOOD);
                 ui_text_right(898, ry + 43, 9.0f, upd ? C_CYAN : C_GOOD, upd ? "update" : "installed");
             }
@@ -4901,6 +5479,10 @@ static void draw_list(void)
                 float pw = ui_pill_width(18.0f, "PLUGIN");
                 px -= pw;
                 ui_pill(px, ry + 30.0f, 18.0f, C_BG, C_VIOLET, "PLUGIN");
+            } else if (tk == REQ_PKG_PSP) {
+                float pw = ui_pill_width(18.0f, "PSP");
+                px -= pw;
+                ui_pill(px, ry + 30.0f, 18.0f, C_BG, C_CYAN, "PSP");
             }
         }
     }
@@ -4912,10 +5494,12 @@ static void draw_list(void)
         ui_text_center(UI_W / 2, 260, 11.0f, C_FAINT,
                        g_filter ? "TRI changes the filter"
                                 : (g_cat == CAT_SEARCH
-                                       ? (g_search_online ? "Try another search or switch back"
-                                                          : "No offline catalog matches")
+                                       ? (g_plat == BS_PLAT_PSP
+                                              ? "Try another PSP search or go back"
+                                              : (g_search_online ? "Try another search or switch back"
+                                                                 : "No offline catalog matches"))
                                        : "Press X or O and try again"));
-        if (!g_filter && g_cat == CAT_SEARCH && !g_list_favs) {
+        if (!g_filter && g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP) {
             const char *hl = g_search_online ? "Local Catalog" : "Search Brewology Web";
             float hw = 25.0f + (float)ui_text_width(12.0f, hl);
             ui_key_hint((UI_W - hw) * 0.5f, 276.0f, "DPAD_L", hl,
@@ -4988,9 +5572,15 @@ static void draw_detail(void)
     char buf[256];
     char ver[40];
     int i;
-    int fav = bs_favs_find(g_favs, g_fav_n, g_slug) >= 0;
-    const BsSlugInst *inst = badge_for(g_slug);
-    int upd = app_update_pending(g_slug, g_det.version);
+    int fav = bs_favs_find(g_favs, g_fav_n, g_slug, g_detail_plat) >= 0;
+    const BsSlugInst *inst = g_detail_plat == BS_PLAT_VITA ? badge_for(g_slug) : NULL;
+    char psp_ver[24];
+    int psp_inst = g_detail_plat == BS_PLAT_PSP &&
+                   psp_installed_ver(g_slug, g_det.name, psp_ver, sizeof(psp_ver));
+    int psp_upd = psp_inst && !bs_ver_is_zero(psp_ver) &&
+                  !bs_ver_is_zero(g_det.version) &&
+                  bs_ver_cmp_str(g_det.version, psp_ver) > 0;
+    int upd = inst ? app_update_pending(g_slug, g_det.version) : 0;
 
     draw_bg();
     draw_header();
@@ -5004,13 +5594,18 @@ static void draw_detail(void)
                  g_det.author[0] ? " · " : "", g_det.author,
                  ddisp[0] ? " · " : "", ddisp);
     }
+    if (psp_inst && !bs_ver_is_zero(psp_ver)) {
+        size_t n = strlen(buf);
+        if (n < sizeof(buf) - 1)
+            snprintf(buf + n, sizeof(buf) - n, " · installed v%s", psp_ver);
+    }
     ui_text_clip(22, 105, 640, 10.5f, C_MUTED, buf);
     if (g_det.downloads_text[0]) ui_text_right(938, 105, 10.0f, C_FAINT, g_det.downloads_text);
 
     ui_round_rect(22, 118, 604, 390, 14.0f, C_CARD);
     {
         float tx = 38.0f;
-        const char *notes = upd ? "WHAT'S NEW" : "RELEASE NOTES";
+        const char *notes = (upd || psp_upd) ? "WHAT'S NEW" : "RELEASE NOTES";
         float w = ui_pill_width(18.0f, "ABOUT");
         ui_pill(tx, 130, 18.0f, g_detail_tab == 0 ? C_BG : C_MUTED,
                 g_detail_tab == 0 ? C_ACCENT : C_PANEL2, "ABOUT");
@@ -5063,6 +5658,13 @@ static void draw_detail(void)
             ui_pill(px, py, 20, C_BG, C_ACCENT, ver);
             px += w + 6.0f;
         }
+        if (g_det.plat == BS_PLAT_PSP) {
+            float w = ui_pill_width(20, "PSP");
+            if (px + w <= 926.0f) {
+                ui_pill(px, py, 20, C_BG, C_CYAN, "PSP");
+                px += w + 6.0f;
+            }
+        }
         if (g_det.format[0]) {
             char fmt[40];
             float w;
@@ -5073,10 +5675,10 @@ static void draw_detail(void)
                 px += w + 6.0f;
             }
         }
-        if (upd) {
+        if (upd || psp_upd) {
             float w = ui_pill_width(20, "Update");
             if (px + w <= 926.0f) ui_pill(px, py, 20, C_BG, C_HOT, "Update");
-        } else if (inst) {
+        } else if (inst || psp_inst) {
             float w = ui_pill_width(20, "Installed");
             if (px + w <= 926.0f) ui_pill(px, py, 20, C_BG, C_GOOD, "Installed");
         }
@@ -5115,10 +5717,17 @@ static void draw_detail(void)
         struct { const char *k; const char *v; } rows[5];
         float yy = 288.0f;
         char ddisp[40];
+        char szbuf[48];
+        const char *szv;
         bs_date_display(g_det.date, ddisp, sizeof(ddisp));
+        szv = g_det.size_text[0] ? g_det.size_text : "-";
+        if (!g_det.size_text[0] && g_det.size_bytes > 0) {
+            bs_format_size(g_det.size_bytes, szbuf, sizeof(szbuf));
+            szv = szbuf;
+        }
         rows[0].k = "Author"; rows[0].v = g_det.author[0] ? g_det.author : "-";
         rows[1].k = "Released"; rows[1].v = ddisp[0] ? ddisp : "-";
-        rows[2].k = "Size"; rows[2].v = g_det.size_text[0] ? g_det.size_text : "-";
+        rows[2].k = "Size"; rows[2].v = szv;
         rows[3].k = "Download"; rows[3].v = g_det.downloads_text[0] ? g_det.downloads_text : "-";
         rows[4].k = "Installs as"; rows[4].v = g_det.install_as[0] ? g_det.install_as : "-";
         for (i = 0; i < 5; i++) {
@@ -5550,6 +6159,7 @@ static void hist_retry(int idx)
     copy_str(det.dl_url, sizeof(det.dl_url), h->dl_url);
     copy_str(det.format, sizeof(det.format), h->format);
     det.size_bytes = h->size_bytes;
+    det.plat = h->plat;
     if (bs_queue_add(g_queue, &g_queue_n, &det, h->slug) != 0) {
         set_msg("The queue is full.");
         return;
@@ -5584,6 +6194,27 @@ static void hist_activate(int idx)
         hist_retry(idx);
         return;
     }
+    if (path_ext_is(h->path, ".pbp")) {
+        if (psp_install_pbp(h->path, h->filename[0] ? h->filename : h->name,
+                            h->slug[0] ? h->slug : h->name) == 0) {
+            h->status = HIST_INSTALLED;
+            bs_hist_save(BS_HIST_PATH, g_hist, g_hist_n);
+        }
+        return;
+    }
+    if (path_ext_is(h->path, ".zip")) {
+        int pz = psp_install_zip(h->path, h->filename[0] ? h->filename : h->name);
+        if (pz > 0) {
+            h->status = HIST_INSTALLED;
+            bs_hist_save(BS_HIST_PATH, g_hist, g_hist_n);
+        } else if (pz == 0) {
+            if (h->plat == BS_PLAT_PSP)
+                set_msg("Saved in ux0:pkgs (PSP archive without EBOOT.PBP): %s", h->filename);
+            else
+                data_prompt_open(h->path, h->filename[0] ? h->filename : h->name);
+        }
+        return;
+    }
     if (!name_is_pkg(h->path)) {
         set_msg("Extra file saved in ux0:pkgs: %s", h->filename);
         return;
@@ -5605,7 +6236,7 @@ static int cleanup_keep_list(void)
         const char *base;
         if (g_queue[i].state != Q_QUEUED && g_queue[i].state != Q_INTERRUPTED &&
             g_queue[i].state != Q_FAILED) continue;
-        make_pkg_path(&g_queue[i].det, NULL, fname, sizeof(fname),
+        make_pkg_path(&g_queue[i].det, g_queue[i].slug, fname, sizeof(fname),
                       part, sizeof(part), finalp, sizeof(finalp));
         base = strrchr(part, '/');
         base = base ? base + 1 : part;
@@ -6244,7 +6875,8 @@ static void backup_restore_all(void)
             if (!bs_pins_find(g_pins, g_pin_n, bpins[i].title_id))
                 bs_pins_set_ver(g_pins, &g_pin_n, BS_PINS_MAX, bpins[i].title_id,
                                 bpins[i].slug, bpins[i].name,
-                                bpins[i].inst_ver, bpins[i].sfo_ver);
+                                bpins[i].inst_ver, bpins[i].sfo_ver,
+                                bpins[i].plat);
         }
         bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
         for (i = 0; i < bmod_n; i++) {
@@ -6765,6 +7397,10 @@ static void search_hist_add(const char *q)
 
 static void search_begin(void)
 {
+    g_search_plat = (g_screen == SCR_PSP || g_screen == SCR_PSPB ||
+                     (g_screen == SCR_LIST && g_plat == BS_PLAT_PSP) ||
+                     (g_screen == SCR_DETAIL && g_detail_plat == BS_PLAT_PSP))
+                        ? BS_PLAT_PSP : BS_PLAT_VITA;
     search_hist_load();
     if (g_search_hist_n > 0) {
         g_search_pick = 1;
@@ -6846,7 +7482,7 @@ static void handle_search_pick(void)
             char q[64];
             copy_str(q, sizeof(q), g_search_hist[g_search_pick_sel - 1]);
             search_hist_add(q);
-            open_search(q);
+            open_search_plat(q, g_search_plat);
         }
     } else if (pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE) {
         remove(BS_SEARCHES_PATH);
@@ -6870,6 +7506,8 @@ static void draw_current(void)
     case SCR_PKGS: draw_pkgs(); break;
     case SCR_FILES: draw_files(); break;
     case SCR_SETTINGS: draw_settings(); break;
+    case SCR_PSP: draw_psp(); break;
+    case SCR_PSPB: draw_pspb(); break;
     case SCR_BOOT: draw_boot(); break;
     default: draw_home(); break;
     }
@@ -6889,7 +7527,8 @@ static void open_selected_from_list(void)
 {
     if (g_row_count == 0) return;
     if (g_list_sel < 0 || g_list_sel >= g_row_count) return;
-    open_detail(g_rows[g_list_sel].slug, g_rows[g_list_sel].category);
+    open_detail(g_rows[g_list_sel].slug, g_rows[g_list_sel].category,
+                g_rows[g_list_sel].plat);
 }
 
 static void open_queue(void)
@@ -6956,7 +7595,10 @@ static void home_activate(int idx)
     const HomeItem *it = &HOME[idx];
     switch (it->kind) {
     case HK_CAT:
-        open_list(idx, it->label);
+        open_list(it->cat, it->label);
+        break;
+    case HK_PSP:
+        open_psp();
         break;
     case HK_UPDATES:
         open_updates();
@@ -6966,6 +7608,8 @@ static void home_activate(int idx)
         break;
     case HK_FAVS:
         g_cat = CAT_SEARCH;
+        g_plat = BS_PLAT_VITA;
+        g_list_back = SCR_HOME;
         g_list_favs = 1;
         g_sort_mode = 2;
         g_filter = 0;
@@ -6994,19 +7638,31 @@ static void home_activate(int idx)
     }
 }
 
+static int home_step(int sel, int dx, int dy)
+{
+    int col = sel % 4;
+    int row = sel / 4;
+    int t;
+    col += dx;
+    row += dy;
+    if (col < 0) col = 0;
+    if (col > 3) col = 3;
+    if (row < 0) row = 0;
+    if (row > 3) row = 3;
+    t = row * 4 + col;
+    if (t >= HOME_COUNT) t = (dy > 0) ? HOME_COUNT - 1 : sel;
+    return t;
+}
+
 static void handle_home(void)
 {
     int sel = g_home_sel_value;
     unsigned int vbtn = footer_hit_items(FOOT_HOME, 4);
 
-    if (pressed(SCE_CTRL_LEFT)) sel = sel - 1;
-    else if (pressed(SCE_CTRL_RIGHT)) sel = sel + 1;
-    else if (pressed(SCE_CTRL_UP)) sel = sel - 3;
-    else if (pressed(SCE_CTRL_DOWN)) sel = sel + 3;
-    if (sel < 0) sel += 12;
-    if (sel > 11) sel -= 12;
-    if (sel < 0) sel = 0;
-    if (sel > 11) sel = 11;
+    if (pressed(SCE_CTRL_LEFT)) sel = home_step(sel, -1, 0);
+    else if (pressed(SCE_CTRL_RIGHT)) sel = home_step(sel, 1, 0);
+    else if (pressed(SCE_CTRL_UP)) sel = home_step(sel, 0, -1);
+    else if (pressed(SCE_CTRL_DOWN)) sel = home_step(sel, 0, 1);
     g_home_sel_value = sel;
 
     if (vbtn == (SCE_CTRL_START | SCE_CTRL_SELECT)) {
@@ -7066,6 +7722,73 @@ static void handle_home(void)
     }
 }
 
+static void handle_psp(void)
+{
+    unsigned int vbtn = footer_hit_items(FOOT_PSP, 2);
+    int i;
+
+    if (g_touch_tap) {
+        for (i = 0; i < 7; i++) {
+            int col = i % 3, row = i / 3;
+            float x = 26.0f + col * 302.0f;
+            float y = 150.0f + row * 98.0f;
+            if (touch_in(x, y, 288.0f, 86.0f)) {
+                g_psp_sel = i;
+                touch_consume();
+                vbtn = SCE_CTRL_CROSS;
+                break;
+            }
+        }
+    }
+    if (pressed(SCE_CTRL_LEFT) && g_psp_sel % 3 > 0) g_psp_sel--;
+    if (pressed(SCE_CTRL_RIGHT) && g_psp_sel % 3 < 2) g_psp_sel++;
+    if (pressed(SCE_CTRL_UP)) {
+        if (g_psp_sel == 6) g_psp_sel = 4;
+        else if (g_psp_sel >= 3) g_psp_sel -= 3;
+    }
+    if (pressed(SCE_CTRL_DOWN)) {
+        if (g_psp_sel < 3) g_psp_sel += 3;
+        else if (g_psp_sel < 6) g_psp_sel = 6;
+    }
+    if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) {
+        if (g_psp_sel == 6) open_psp_local();
+        else open_list(PSP_CATS[g_psp_sel], CAT_NAMES[PSP_CATS[g_psp_sel]]);
+    } else if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
+        g_screen = SCR_HOME;
+        g_crumb[0] = 0;
+    }
+}
+
+static void handle_pspb(void)
+{
+    unsigned int vbtn = footer_hit_items(FOOT_PSPB, 2);
+    int visible = 6;
+
+    if (!vbtn && g_touch_tap && g_pspb_n > 0 && g_touch_y >= 118.0f) {
+        int base = g_pspb_sel / visible * visible;
+        int idx = base + (int)((g_touch_y - 118.0f) / 62.0f);
+        if (idx >= base && idx < base + visible && idx < g_pspb_n) {
+            g_pspb_sel = idx;
+            touch_consume();
+            vbtn = SCE_CTRL_CROSS;
+        }
+    }
+    if (pressed(SCE_CTRL_UP) && g_pspb_sel > 0) g_pspb_sel--;
+    if (pressed(SCE_CTRL_DOWN) && g_pspb_sel + 1 < g_pspb_n) g_pspb_sel++;
+    if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) {
+        if (g_pspb_n > 0) {
+            char path[320];
+            BsPkgFile *p = &g_pkgs[g_pspb_map[g_pspb_sel]];
+            snprintf(path, sizeof(path), "%s/%s", BS_PACKAGES_DIR, p->name);
+            psp_install_pbp(path, p->name, p->title[0] ? p->title : p->name);
+            psp_local_build();
+        }
+    } else if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
+        g_screen = SCR_PSP;
+        g_pspb_sel = 0;
+    }
+}
+
 static void handle_list(void)
 {
     unsigned int vbtn = footer_hit_items(FOOT_LIST, 8);
@@ -7079,7 +7802,7 @@ static void handle_list(void)
         const char *mname = NULL;
         float mw = 0.0f;
         float mx = fx;
-        if (g_cat == CAT_SEARCH && !g_list_favs)
+        if (g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP)
             mname = g_search_online ? "Catalog" : "Web";
         else if (g_cat == CAT_NEW && !g_list_favs && g_home_new_count > 0)
             mname = "Clear NEW";
@@ -7099,7 +7822,8 @@ static void handle_list(void)
         }
     }
 
-    if (g_touch_tap && g_row_count == 0 && !g_filter && g_cat == CAT_SEARCH && !g_list_favs) {
+    if (g_touch_tap && g_row_count == 0 && !g_filter && g_cat == CAT_SEARCH &&
+        !g_list_favs && g_plat != BS_PLAT_PSP) {
         const char *hl = g_search_online ? "Local Catalog" : "Search Brewology Web";
         float hw = 25.0f + (float)ui_text_width(12.0f, hl);
         if (touch_in((UI_W - hw) * 0.5f - 12.0f, 268.0f, hw + 24.0f, 34.0f)) {
@@ -7161,7 +7885,8 @@ static void handle_list(void)
     }
     if ((pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE) && g_row_count > 0) {
         BsRow *r = &g_rows[g_list_sel];
-        fav_toggle(r->slug, r->name[0] ? r->name : r->slug, r->version);
+        fav_toggle(r->slug, r->name[0] ? r->name : r->slug, r->version,
+                   r->plat);
         if (g_list_favs) {
             int keep = g_list_sel;
             favs_to_rows();
@@ -7193,7 +7918,7 @@ static void handle_list(void)
         toast("Sort", SORT_NAMES[g_sort_mode]);
     }
     if (dpad_pressed(SCE_CTRL_LEFT) || dpad_l_touch) {
-        if (g_cat == CAT_SEARCH && !g_list_favs) {
+        if (g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP) {
             g_search_online = !g_search_online;
             g_page = 1;
             g_list_sel = 0;
@@ -7215,8 +7940,12 @@ static void handle_list(void)
     }
     if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) open_selected_from_list();
     if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
-        g_screen = SCR_HOME;
-        g_crumb[0] = 0;
+        if (g_list_back == SCR_PSP) {
+            open_psp();
+        } else {
+            g_screen = SCR_HOME;
+            g_crumb[0] = 0;
+        }
     }
 }
 
@@ -7349,7 +8078,7 @@ static void handle_detail(void)
         } else set_msg("Queue full (max %d).", BS_QUEUE_MAX);
     }
     if (pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE)
-        fav_toggle(g_slug, g_det.name, g_det.version);
+        fav_toggle(g_slug, g_det.name, g_det.version, g_det.plat);
     if (pressed(SCE_CTRL_SELECT) || vbtn == SCE_CTRL_SELECT) {
         if (g_det.shot_count > 0) shots_enter();
         else toast("Screenshot", "No images for this app");
@@ -7359,7 +8088,7 @@ static void handle_detail(void)
             g_detail_menu = 1;
             g_detail_menu_sel = 0;
         } else if (g_det.author[0]) {
-            open_search(g_det.author);
+            open_search_plat(g_det.author, g_detail_plat);
         }
     }
     if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
@@ -7378,7 +8107,7 @@ static void hist_record_sync(const BsDetail *det, const char *slug, int rc)
     struct stat st;
 
     if (!det) return;
-    make_pkg_path(det, NULL, fname, sizeof(fname), part, sizeof(part),
+    make_pkg_path(det, slug, fname, sizeof(fname), part, sizeof(part),
                   finalp, sizeof(finalp));
     memset(&hi, 0, sizeof(hi));
     copy_str(hi.slug, sizeof(hi.slug), slug ? slug : "");
@@ -7390,6 +8119,7 @@ static void hist_record_sync(const BsDetail *det, const char *slug, int rc)
     copy_str(hi.dl_url, sizeof(hi.dl_url), det->dl_url);
     copy_str(hi.format, sizeof(hi.format), det->format);
     copy_str(hi.path, sizeof(hi.path), finalp);
+    hi.plat = det->plat;
     if (rc == BS_DL_OK && stat(finalp, &st) == 0) hi.size_bytes = (long long)st.st_size;
     else hi.size_bytes = det->size_bytes;
     if (hi.size_bytes > 0 && !hi.size_text[0])
@@ -7417,14 +8147,22 @@ static void files_download_index(int idx)
     copy_str(tmp.sha256, sizeof(tmp.sha256), f->sha256);
     copy_str(tmp.size_text, sizeof(tmp.size_text), f->size_text);
     tmp.size_bytes = f->size_bytes;
-    make_pkg_path(&tmp, NULL, fname, sizeof(fname), part, sizeof(part),
+    make_pkg_path(&tmp, g_slug, fname, sizeof(fname), part, sizeof(part),
                   finalp, sizeof(finalp));
     if (file_already_have(finalp, f->sha256)) {
-        if (path_ext_is(finalp, ".zip") && !data_marker_present(finalp)) {
-            data_prompt_open(finalp, f->name);
-            if (g_data_prompt) {
-                if (g_dl_all) g_dl_all_idx = idx + 1;
-                return;
+        if (path_ext_is(finalp, ".pbp")) {
+            psp_install_pbp(finalp, f->name, g_slug);
+            return;
+        }
+        if (path_ext_is(finalp, ".zip")) {
+            int pz = psp_install_zip(finalp, f->name);
+            if (pz != 0) return;
+            if (tmp.plat != BS_PLAT_PSP && !data_marker_present(finalp)) {
+                data_prompt_open(finalp, f->name);
+                if (g_data_prompt) {
+                    if (g_dl_all) g_dl_all_idx = idx + 1;
+                    return;
+                }
             }
         }
         set_msg("%s is already downloaded.", f->name);
@@ -7667,7 +8405,8 @@ static void handle_pin_picker(void)
         g_pin_pick_sel >= 0 && g_pin_pick_sel < g_pin_pick_n) {
         const BsInstalledApp *a = &g_inst[g_pin_pick_inst];
         const BsRow *row = &g_index[g_pin_pick_rows[g_pin_pick_sel]];
-        if (bs_pins_set(g_pins, &g_pin_n, BS_PINS_MAX, a->title_id, row->slug, row->name)) {
+        if (bs_pins_set(g_pins, &g_pin_n, BS_PINS_MAX, a->title_id, row->slug,
+                        row->name, BS_PLAT_VITA)) {
             bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
             g_pin_pick = 0;
             scan_installed();
@@ -7691,16 +8430,16 @@ static void upd_action(void)
     if (g_upd_sel < 0 || g_upd_sel >= g_upd_n) return;
     l = &g_upd_lines[g_upd_sel];
     if (l->kind == 2) {
-        open_detail(g_index[l->row].slug, "");
+        open_detail(g_index[l->row].slug, "", BS_PLAT_VITA);
         return;
     }
     if (l->kind == 1) {
         BsUpdResult *r = &g_upd[l->inst];
-        if (r->row >= 0) download_slug(g_index[r->row].slug);
+        if (r->row >= 0) download_slug(g_index[r->row].slug, BS_PLAT_VITA);
         else if (g_index_n > 0) pin_picker_open(l->inst);
         else {
             const BsSlugInst *s = slug_for_title(g_inst[l->inst].title_id);
-            if (s && s->slug[0]) open_detail(s->slug, "");
+            if (s && s->slug[0]) open_detail(s->slug, "", BS_PLAT_VITA);
             else set_msg("Catalog index empty. Press TRI to refresh.");
         }
     }
@@ -8135,7 +8874,7 @@ static void pkg_install(void)
         return;
     }
     if (g_pkgs[g_pkg_sel].kind == 3) {
-        psp_install_pbp(path, name);
+        psp_install_pbp(path, name, g_pkgs[g_pkg_sel].title);
         return;
     }
     (void)install_request(path, name, 1, 1);
@@ -8736,7 +9475,7 @@ static void handle_ime(void)
             pin_picker_build();
         } else if (g_ime_buf[0]) {
             search_hist_add(g_ime_buf);
-            open_search(g_ime_buf);
+            open_search_plat(g_ime_buf, g_search_plat);
         }
         g_ime_mode = 0;
     } else if (r < 0) {
@@ -8799,8 +9538,6 @@ int main(void)
     sceIoMkdir(BS_PACKAGES_DIR, 0777);
     sceIoMkdir(BS_SHOTS_DIR, 0777);
     sceIoMkdir(BS_CACHE_DIR, 0777);
-    bs_cache_prune(BS_CACHE_DIR, BS_CACHE_MAX_AGE);
-
     scePowerSetArmClockFrequency(444);
     scePowerSetBusClockFrequency(222);
     scePowerSetGpuClockFrequency(222);
@@ -8822,18 +9559,32 @@ int main(void)
 
     g_html = malloc(HTML_CAP);
     if (!g_html) {
+        bs_log_write("BOOT", "OOM allocating g_html (%d)", HTML_CAP);
         vita2d_start_drawing();
         vita2d_clear_screen();
-        ui_text(20, 40, 12.0f, C_INK, "Memoria insufficiente.");
+        ui_text(20, 40, 12.0f, C_INK, "Out of memory.");
         vita2d_end_drawing();
         vita2d_swap_buffers();
         vita2d_wait_rendering_done();
+        sceKernelDelayThread(2500000);
         if (g_logo) vita2d_free_texture(g_logo);
         ui_exit();
         vita2d_fini();
         sceKernelExitProcess(0);
     }
     g_html[0] = 0;
+
+    g_now = now_sec();
+    g_boot_step = 8;
+    g_boot_prog = 0.02f;
+    g_boot_disp_prog = 0.02f;
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    draw_boot();
+    vita2d_end_drawing();
+    vita2d_swap_buffers();
+
+    bs_cache_prune(BS_CACHE_DIR, BS_CACHE_MAX_AGE);
 
     g_queue_n = bs_queue_load(BS_QUEUE_PATH, g_queue, BS_QUEUE_MAX, NULL);
     if (g_queue_n < 0) g_queue_n = 0;
@@ -8895,6 +9646,8 @@ int main(void)
     }
     scan_installed();
     refresh_packages();
+    bs_log_write("BOOT", "start ver=%s vita=%d psp=%d pkgs=%d",
+                 BS_VERSION, g_inst_n, g_psp_scan_n, g_pkg_n);
 
     g_home_sel_value = 0;
     g_now = now_sec();
@@ -8975,6 +9728,8 @@ int main(void)
             case SCR_PKGS: handle_pkgs(); break;
             case SCR_FILES: handle_files(); break;
             case SCR_SETTINGS: handle_settings(); break;
+            case SCR_PSP: handle_psp(); break;
+            case SCR_PSPB: handle_pspb(); break;
             case SCR_BOOT: handle_boot(); break;
             default: break;
             }

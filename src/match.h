@@ -10,6 +10,7 @@ typedef struct {
     char inst_ver[32];
     char sfo_ver[16];
     int ignored;
+    int plat;
 } BsPin;
 
 #define BS_PINS_MAX 256
@@ -18,10 +19,11 @@ int bs_pins_load(const char *path, BsPin *pins, int max);
 int bs_pins_save(const char *path, const BsPin *pins, int n);
 const BsPin *bs_pins_find(const BsPin *pins, int n, const char *title_id);
 int bs_pins_set(BsPin *pins, int *n, int max,
-                const char *title_id, const char *slug, const char *name);
+                const char *title_id, const char *slug, const char *name,
+                int plat);
 int bs_pins_set_ver(BsPin *pins, int *n, int max,
                     const char *title_id, const char *slug, const char *name,
-                    const char *inst_ver, const char *sfo_ver);
+                    const char *inst_ver, const char *sfo_ver, int plat);
 int bs_pins_set_ignored(BsPin *pins, int *n, int max,
                         const char *title_id, const char *slug, const char *name,
                         int ignored);

@@ -1,6 +1,7 @@
 #include "pkglist.h"
 #include "vpk_installer.h"
 #include "sfo.h"
+#include "vercmp.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,8 +14,59 @@ static unsigned int rd_le32(const unsigned char *p)
            ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
 }
 
+static int title_version(const char *title, char *out, size_t cap)
+{
+    const char *p, *last = NULL;
+    BsVer v;
+    size_t len;
+    if (!title || !out || cap < 2) return -1;
+    for (p = title; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '-') last = p + 1;
+    }
+    if (!last) return -1;
+    if (*last == 'v' || *last == 'V') last++;
+    if (!(*last >= '0' && *last <= '9')) return -1;
+    for (len = 0; last[len] && len < cap - 1; len++) {
+        char c = last[len];
+        if (!((c >= '0' && c <= '9') || c == '.')) break;
+    }
+    while (len > 0 && last[len - 1] == '.') len--;
+    if (len == 0) return -1;
+    memcpy(out, last, len);
+    out[len] = 0;
+    if (bs_ver_parse(out, &v) != 0 || bs_ver_is_zero(out)) {
+        out[0] = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void sfo_pick_version(const unsigned char *sfo, size_t len,
+                             const char *title, char *out, size_t cap)
+{
+    char alt[32];
+    size_t n;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (bs_sfo_get_string(sfo, len, "APP_VER", out, cap) == 0 &&
+        !bs_ver_is_zero(out))
+        return;
+    out[0] = 0;
+    if (bs_sfo_get_string(sfo, len, "DISC_VERSION", out, cap) == 0 &&
+        !bs_ver_is_zero(out))
+        return;
+    out[0] = 0;
+    if (title && title[0] && title_version(title, alt, sizeof(alt)) == 0) {
+        n = strlen(alt);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, alt, n);
+        out[n] = 0;
+    }
+}
+
 static int pbp_app_info(const char *path, char *tid_out, size_t tid_cap,
-                        char *title_out, size_t title_cap)
+                        char *title_out, size_t title_cap,
+                        char *ver_out, size_t ver_cap)
 {
     FILE *f;
     unsigned char hdr[40];
@@ -74,14 +126,30 @@ static int pbp_app_info(const char *path, char *tid_out, size_t tid_cap,
         bs_sfo_get_string(sfo, sfo_len, "TITLE_ID", tid_out, tid_cap) : -1;
     got_title = (title_out && title_cap > 0) ?
         bs_sfo_get_string(sfo, sfo_len, "TITLE", title_out, title_cap) : -1;
-    free(sfo);
     if (title_out && title_cap > 0) {
         for (i = 0; title_out[i]; i++) {
             if (title_out[i] == '\r' || title_out[i] == '\n' || title_out[i] == '\t')
                 title_out[i] = ' ';
         }
     }
+    if (ver_out && ver_cap > 0)
+        sfo_pick_version(sfo, sfo_len, title_out, ver_out, ver_cap);
+    free(sfo);
     return (got_tid == 0 || got_title == 0) ? 0 : -1;
+}
+
+int bs_pbp_info(const char *path, char *title_out, size_t title_cap,
+                char *ver_out, size_t ver_cap)
+{
+    if (title_out && title_cap > 0) title_out[0] = 0;
+    if (ver_out && ver_cap > 0) ver_out[0] = 0;
+    return pbp_app_info(path, NULL, 0, title_out, title_cap, ver_out, ver_cap);
+}
+
+int bs_pbp_title(const char *path, char *title_out, size_t title_cap)
+{
+    if (!title_out || title_cap == 0) return -1;
+    return pbp_app_info(path, NULL, 0, title_out, title_cap, NULL, 0);
 }
 
 static int has_suffix_ci(const char *s, const char *suffix)
@@ -154,7 +222,7 @@ int bs_pkg_scan(const char *dir, BsPkgFile *out, int max,
             }
         } else if (kind == 3) {
             pbp_app_info(path, out[n].title_id, sizeof(out[n].title_id),
-                         out[n].title, sizeof(out[n].title));
+                         out[n].title, sizeof(out[n].title), NULL, 0);
         }
         total += out[n].size;
         n++;

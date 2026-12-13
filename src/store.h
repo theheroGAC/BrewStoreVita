@@ -8,6 +8,8 @@
 #define BS_MAX_ROWS 128
 #define BS_DESC_CAP 8192
 
+enum { BS_PLAT_VITA = 0, BS_PLAT_PSP = 1 };
+
 typedef struct {
     char slug[96];
     char name[160];
@@ -20,6 +22,7 @@ typedef struct {
     char format[32];
     int cat;
     unsigned int cats;
+    int plat;
 } BsRow;
 
 #define BS_MAX_SHOTS 8
@@ -54,6 +57,7 @@ typedef struct {
     char install_as[32];
     BsFile files[BS_MAX_FILES];
     int file_count;
+    int plat;
 } BsDetail;
 
 int bs_parse_list(const char *html, BsRow *rows, int max_rows);
@@ -61,8 +65,13 @@ int bs_list_has_next(const char *html, int cur_page);
 int bs_parse_detail(const char *html, BsDetail *out);
 
 int bs_url_category(char *out, size_t cap, const char *cat_slug, int page);
+int bs_url_category_plat(char *out, size_t cap, int plat, const char *cat_slug,
+                         int page);
 int bs_url_search(char *out, size_t cap, const char *query, int page);
+int bs_url_search_plat(char *out, size_t cap, int plat, const char *query,
+                       int page);
 int bs_url_detail(char *out, size_t cap, const char *slug);
+int bs_url_detail_plat(char *out, size_t cap, int plat, const char *slug);
 
 void bs_url_encode(const char *in, char *out, size_t cap);
 void bs_html_unescape(const char *in, char *out, size_t cap);
