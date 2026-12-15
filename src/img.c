@@ -233,6 +233,14 @@ static int icon_thread(SceSize args, void *argp)
             sceKernelUnlockMutex(g_lock, 1);
             continue;
         }
+        if (!bs_net_ready() || !bs_net_connected()) {
+            sceKernelLockMutex(g_lock, 1, NULL);
+            g_slots[idx].state = 0;
+            g_slots[idx].url[0] = 0;
+            sceKernelUnlockMutex(g_lock, 1);
+            sceKernelDelayThread(40000);
+            continue;
+        }
         if (img_fetch(url, &raw, &len, 512 * 1024, 20) == 0 && raw && len) {
             icon_cache_write(url, raw, len);
             sceKernelLockMutex(g_lock, 1, NULL);
@@ -278,7 +286,7 @@ void icons_init(void)
 void icons_shutdown(void)
 {
     int i;
-    SceUInt timeout = 3000000;
+    SceUInt timeout = 15000000;
     if (!g_started) return;
     g_run = 0;
     if (sceKernelWaitThreadEnd(g_thread, NULL, &timeout) < 0) {

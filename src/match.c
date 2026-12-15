@@ -226,9 +226,9 @@ int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix,
         field_clean(slug); field_clean(name); field_clean(ver);
         field_clean(author); field_clean(cat); field_clean(date);
         field_clean(dl); field_clean(icon); field_clean(fmt);
-        if (fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%u\n",
+        if (fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%u\t%d\n",
                     slug, name, ver, author, cat, date, dl, icon, fmt,
-                    rows[i].cat, rows[i].cats) < 0)
+                    rows[i].cat, rows[i].cats, rows[i].ord) < 0)
             goto fail;
     }
     if (fflush(f) != 0) goto fail;
@@ -273,14 +273,14 @@ int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out,
     }
     while (*p && n < max) {
         char *eol = strchr(p, '\n');
-        char *fields[11];
         int nf;
         if (eol) *eol = 0;
         strip_eol(p);
         if (p[0]) {
+            char *fields[12];
             char line[1024];
             copy_str(line, sizeof(line), p);
-            nf = split_tabs(line, fields, v5 ? 11 : (v2 ? 9 : 10));
+            nf = split_tabs(line, fields, v5 ? 12 : (v2 ? 9 : 10));
             if (nf >= 2 && fields[0][0] && fields[1][0]) {
                 BsRow *r = &rows[n];
                 memset(r, 0, sizeof(*r));
@@ -296,6 +296,7 @@ int bs_index_load(const char *path, BsRow *rows, int max, long *stamp_out,
                 if (v5) {
                     r->cat = nf >= 10 ? atoi(fields[9]) : -1;
                     r->cats = nf >= 11 ? (unsigned int)strtoul(fields[10], NULL, 10) : 0;
+                    r->ord = nf >= 12 ? atoi(fields[11]) : 0;
                 } else {
                     r->cat = ((v4 || v3) && nf >= 10) ? atoi(fields[9]) : -1;
                     r->cats = 0;

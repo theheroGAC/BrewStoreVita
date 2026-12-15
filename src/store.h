@@ -23,6 +23,7 @@ typedef struct {
     int cat;
     unsigned int cats;
     int plat;
+    int ord;
 } BsRow;
 
 #define BS_MAX_SHOTS 8

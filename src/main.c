@@ -165,12 +165,14 @@ static volatile int g_boot_step;
 static volatile float g_boot_prog;
 static float g_boot_disp_prog;
 static BsRow *g_boot_rows;
-static int g_boot_got[6];
+static int g_boot_got[7];
 static volatile int g_boot_offline;
 static double g_boot_done_at;
 static int g_boot_probe_done;
 static int g_boot_probe_ok;
 static int g_session_cat_fresh[6];
+static double g_new_live_at;
+static double g_psp_new_live_at;
 static double g_power_tick_last;
 static int g_sleep_countdown;
 static double g_sleep_at;
@@ -190,6 +192,8 @@ static SceUID g_probe_tid = -1;
 static volatile int g_probe_state;
 static BsRow g_probe_rows[BS_MAX_ROWS];
 static int g_probe_n;
+static BsRow g_probe_psp_rows[BS_MAX_ROWS];
+static int g_probe_psp_n;
 static double g_probe_last;
 static double g_boot_at;
 static int g_run;
@@ -290,6 +294,10 @@ static long g_last_visit_ts;
 static int g_visit_saved;
 static int g_home_upd_count;
 static int g_home_new_count;
+static BsRow g_psp_new_rows[BS_MAX_ROWS];
+static int g_psp_new_n;
+static int g_psp_new_count;
+static int g_psp_upd_count;
 static BsSeenItem g_seen[BS_SEEN_MAX];
 static int g_seen_n;
 static int g_detail_return = SCR_LIST;
@@ -361,7 +369,7 @@ static double g_dl_speed;
 static char g_dl_eta[48];
 static int g_dl_cancelled;
 
-enum { DS_IDLE = 0, DS_RUNNING, DS_PAUSED, DS_DONE, DS_FAILED };
+enum { DS_IDLE = 0, DS_RUNNING, DS_PAUSED, DS_DONE, DS_FAILED, DS_CANCELLED };
 enum { DLK_NONE = 0, DLK_SINGLE, DLK_QUEUE };
 
 typedef struct {
@@ -370,6 +378,7 @@ typedef struct {
     int ask;
     volatile int state;
     volatile int pause_req;
+    volatile int cancel_req;
     volatile int rc;
     volatile int done;
     volatile int total;
@@ -387,12 +396,34 @@ typedef struct {
 } BgDl;
 
 static BgDl g_bg;
+static int g_bg_cancel_remove;
+static float g_hdr_cancel_x;
+static float g_hdr_cancel_w;
 static int g_queue_running;
 static int g_pkg_pending_queue;
+static char g_install_title[64];
 static char g_install_file[256];
 static int g_install_stage;
+static float g_install_disp_frac;
 static char g_install_msg[160];
 static char g_install_err[160];
+static SceUID g_inst_mtx = -1;
+static volatile int g_inst_done;
+static volatile int g_inst_rc;
+static int g_inst_running;
+
+enum { IJ_VPK = 0, IJ_PBP, IJ_PSP_ZIP, IJ_DATA_ZIP };
+
+typedef struct {
+    int kind;
+    char src[256];
+    char dst[340];
+    char pdir[256];
+    char stage[64];
+    long long total_bytes;
+} BsInstallJob;
+
+static BsInstallJob g_inst_job;
 
 static int g_shot_idx;
 static int g_shot_full;
@@ -455,6 +486,10 @@ static void pin_picker_build(void);
 static void home_badges_refresh(void);
 static int row_is_new(const BsRow *r);
 static void draw_current(void);
+static void bg_pause_toggle(void);
+static void bg_cancel_download(int remove_item);
+static int psp_installed_ver(const char *slug, const char *name,
+                             char *ver, size_t cap);
 static void bg_poll_progress(void);
 static void bg_poll(void);
 
@@ -710,6 +745,7 @@ static void copy_str(char *dst, size_t cap, const char *src)
 static void set_msg(const char *fmt, ...)
 {
     va_list ap;
+    g_now = now_sec();
     va_start(ap, fmt);
     vsnprintf(g_msg, sizeof(g_msg), fmt, ap);
     va_end(ap);
@@ -718,8 +754,9 @@ static void set_msg(const char *fmt, ...)
 
 static void toast(const char *title, const char *text)
 {
+    g_now = now_sec();
     snprintf(g_toast_title, sizeof(g_toast_title), "%s", title ? title : "");
-            copy_str(g_toast_text, sizeof(g_toast_text), text);
+    copy_str(g_toast_text, sizeof(g_toast_text), text);
     g_toast_start = g_now;
     g_toast_until = g_now + 3.4;
 }
@@ -774,7 +811,9 @@ static void draw_dl_header(float right_lim)
     float frac = 0.0f;
     unsigned int col = C_ACCENT;
     float avail;
+    float cw_p;
 
+    g_hdr_cancel_w = 0.0f;
     if (!g_bg.active) return;
     if (g_bg.total > 0)
         frac = (float)((double)g_bg.done / (double)g_bg.total);
@@ -790,21 +829,32 @@ static void draw_dl_header(float right_lim)
         snprintf(buf, sizeof(buf), "%d%% · %.1f MB/s · %s",
                  (int)(frac * 100.0f + 0.5f), g_bg.speed / (1024.0 * 1024.0),
                  g_bg.name);
+    cw_p = ui_pill_width(18.0f, "Cancel");
     avail = right_lim - 206.0f;
-    if (avail < 100.0f) avail = 100.0f;
-    if (avail > 220.0f) {
-        float textw = avail - 86.0f;
-        float tw;
-        float hw;
-        if (textw > 460.0f) textw = 460.0f;
-        ui_text_clip(206, 36, textw, 11.0f, col, buf);
-        tw = (float)ui_text_width(11.0f, buf);
-        hw = 206.0f + (tw < textw ? tw : textw) + 12.0f;
-        if (hw + 70.0f <= right_lim)
-            ui_key_hint(hw, 27.0f, "STA",
-                        g_bg.state == DS_PAUSED ? "Resume" : "Pause",
-                        g_bg.state == DS_PAUSED ? C_CYAN : C_MUTED);
+    if (avail >= 210.0f) {
+        float cx = right_lim - cw_p;
+        float rlim = cx - 8.0f;
+        float ravail = rlim - 206.0f;
+        ui_pill(cx, 19.0f, 18.0f, C_BG, C_HOT, "Cancel");
+        g_hdr_cancel_x = cx;
+        g_hdr_cancel_w = cw_p;
+        if (ravail > 200.0f) {
+            float textw = ravail - 86.0f;
+            float tw;
+            float hw;
+            if (textw > 400.0f) textw = 400.0f;
+            ui_text_clip(206, 36, textw, 11.0f, col, buf);
+            tw = (float)ui_text_width(11.0f, buf);
+            hw = 206.0f + (tw < textw ? tw : textw) + 10.0f;
+            if (hw + 70.0f <= rlim)
+                ui_key_hint(hw, 27.0f, "STA",
+                            g_bg.state == DS_PAUSED ? "Resume" : "Pause",
+                            g_bg.state == DS_PAUSED ? C_CYAN : C_MUTED);
+        } else {
+            ui_text_clip(206, 36, ravail, 11.0f, col, buf);
+        }
     } else {
+        if (avail < 100.0f) avail = 100.0f;
         if (avail > 520.0f) avail = 520.0f;
         ui_text_clip(206, 36, avail, 11.0f, col, buf);
     }
@@ -870,6 +920,7 @@ static void draw_header(void)
         ui_pill(left_edge, 17, 22, C_BG, C_CYAN, b);
     }
 
+    g_hdr_cancel_w = 0.0f;
     if (g_bg.active && !g_dl_active) draw_dl_header(left_edge - 14.0f);
     else if (g_crumb[0]) {
         float mw = left_edge - 194.0f;
@@ -952,7 +1003,11 @@ static int queue_foot_hints(TouchHint *out)
         out[1] = (TouchHint){"L/R", "History", C_CYAN, 12.0f, SCE_CTRL_RTRIGGER};
         out[2] = (TouchHint){"TRI", "Remove", C_CYAN, 12.0f, SCE_CTRL_TRIANGLE};
         out[3] = (TouchHint){"SQR", "Clear finished", C_GOLD, 12.0f, SCE_CTRL_SQUARE};
-        out[4] = (TouchHint){"STA", "Download all", C_GOOD, 12.0f, SCE_CTRL_START};
+        if (g_bg.active)
+            out[4] = (TouchHint){"STA", g_bg.state == DS_PAUSED ? "Resume" : "Pause",
+                                 C_CYAN, 12.0f, SCE_CTRL_START};
+        else
+            out[4] = (TouchHint){"STA", "Download all", C_GOOD, 12.0f, SCE_CTRL_START};
         out[5] = (TouchHint){"SEL", "Clean up", C_HOT, 12.0f, SCE_CTRL_SELECT};
         out[6] = (TouchHint){"O", "Back", C_HOT, 0.0f, SCE_CTRL_CIRCLE};
         return 7;
@@ -1101,7 +1156,10 @@ static int net_ensure_mode(int show_ui)
             icons_init();
             bs_shots_init();
         }
-        return 0;
+        if (bs_net_connected()) return 0;
+        if (!show_ui) return -1;
+        set_msg("No Wi-Fi connection. Turn on Wi-Fi and retry.");
+        return -1;
     }
     if (!show_ui) return -1;
     g_ui_cancelled = 0;
@@ -1824,11 +1882,13 @@ static void seen_mark(const char *slug, const char *ver, int day)
 
 static void seen_mark_all_new(void)
 {
+    const BsRow *src = (g_cat == CAT_PSP_NEW) ? g_psp_new_rows : g_index;
+    int sn = (g_cat == CAT_PSP_NEW) ? g_psp_new_n : g_index_n;
     int i, j, changed = 0;
-    for (i = 0; i < g_index_n; i++) {
-        const BsRow *r = &g_index[i];
+    for (i = 0; i < sn; i++) {
+        const BsRow *r = &src[i];
         int day = 0;
-        if (!(r->cats & (1u << CAT_NEW))) continue;
+        if (g_cat != CAT_PSP_NEW && !(r->cats & (1u << CAT_NEW))) continue;
         if (!row_is_new(r)) continue;
         if (!bs_date_key(r->date, &day) || day <= 0) continue;
         {
@@ -1863,15 +1923,41 @@ static void seen_mark_all_new(void)
 
 static void home_badges_refresh(void)
 {
-    int i, upd = 0, nw = 0;
+    int i, upd = 0, nw = 0, pnw = 0, pup = 0;
     for (i = 0; i < g_inst_n; i++) {
         if (g_upd[i].cls == BS_CLS_UPDATE) upd++;
     }
     for (i = 0; i < g_index_n; i++) {
         if ((g_index[i].cats & (1u << CAT_NEW)) && row_is_new(&g_index[i])) nw++;
     }
+    for (i = 0; i < g_psp_new_n; i++) {
+        char pspv[24];
+        if (row_is_new(&g_psp_new_rows[i])) pnw++;
+        if (psp_installed_ver(g_psp_new_rows[i].slug, g_psp_new_rows[i].name,
+                              pspv, sizeof(pspv)) &&
+            !bs_ver_is_zero(pspv) && !bs_ver_is_zero(g_psp_new_rows[i].version) &&
+            bs_ver_cmp_str(g_psp_new_rows[i].version, pspv) > 0)
+            pup++;
+    }
     g_home_upd_count = upd;
     g_home_new_count = nw;
+    g_psp_new_count = pnw;
+    g_psp_upd_count = pup;
+}
+
+static void psp_new_store(const BsRow *rows, int n)
+{
+    int i, w = 0;
+    if (!rows || n <= 0) return;
+    for (i = 0; i < n && w < BS_MAX_ROWS; i++) {
+        if (!rows[i].slug[0] || !rows[i].name[0]) continue;
+        g_psp_new_rows[w] = rows[i];
+        g_psp_new_rows[w].plat = BS_PLAT_PSP;
+        w++;
+    }
+    g_psp_new_n = w;
+    if (w > 0) g_psp_new_live_at = g_now;
+    home_badges_refresh();
 }
 
 #define BS_PSP_SCAN_MAX 128
@@ -2107,6 +2193,10 @@ static int cmp_date_desc(const void *a, const void *b)
     bs_date_key(ra->date, &da);
     bs_date_key(rb->date, &db);
     if (da != db) return db - da;
+    if (ra->ord != rb->ord) {
+        if (ra->ord > 0 && rb->ord > 0) return ra->ord - rb->ord;
+        return ra->ord > 0 ? -1 : 1;
+    }
     return strcasecmp(ra->name, rb->name);
 }
 
@@ -2118,6 +2208,10 @@ static int cmp_date_asc(const void *a, const void *b)
     bs_date_key(ra->date, &da);
     bs_date_key(rb->date, &db);
     if (da != db) return da - db;
+    if (ra->ord != rb->ord) {
+        if (ra->ord > 0 && rb->ord > 0) return rb->ord - ra->ord;
+        return ra->ord > 0 ? 1 : -1;
+    }
     return strcasecmp(ra->name, rb->name);
 }
 
@@ -2253,7 +2347,9 @@ static void refresh_rows_view(void)
     if (g_list_sel >= 0 && g_list_sel < g_row_count)
         copy_str(keep, sizeof(keep), g_rows[g_list_sel].slug);
     apply_filter();
-    apply_sort();
+    if (!((g_cat == CAT_NEW || g_cat == CAT_PSP_NEW) && !g_list_local &&
+          g_sort_mode == 2))
+        apply_sort();
     for (i = 0; i < g_row_count; i++) {
         if (keep[0] && strcmp(g_rows[i].slug, keep) == 0) {
             sel = i;
@@ -2317,6 +2413,12 @@ static int merge_live_rows(const BsRow *rows, int n, int cat)
 {
     int i, changed = 0;
     if (!rows || n <= 0 || cat < 0 || cat > 5) return 0;
+    if (cat == CAT_NEW) {
+        int k;
+        g_new_live_at = g_now;
+        for (k = 0; k < g_index_n; k++)
+            if (g_index[k].ord > 0) g_index[k].ord += n;
+    }
     for (i = 0; i < n; i++) {
         const BsRow *r = &rows[i];
         int at;
@@ -2328,16 +2430,19 @@ static int merge_live_rows(const BsRow *rows, int n, int cat)
                 g_index[g_index_n] = *r;
                 g_index[g_index_n].cat = cat;
                 g_index[g_index_n].cats = (1u << cat) | extra_mask;
+                g_index[g_index_n].ord = (cat == CAT_NEW) ? (i + 1) : 0;
                 g_index_n++;
                 changed++;
             }
         } else {
             int old_cat = g_index[at].cat;
             unsigned int old_cats = g_index[at].cats;
+            int old_ord = g_index[at].ord;
             if (row_differs(r, &g_index[at])) changed++;
             g_index[at] = *r;
             g_index[at].cat = old_cat >= 0 ? old_cat : cat;
             g_index[at].cats = old_cats | (1u << cat) | extra_mask;
+            g_index[at].ord = (cat == CAT_NEW) ? (i + 1) : old_ord;
         }
     }
     return changed;
@@ -2518,6 +2623,13 @@ static int load_list_page(void)
         if (!stamp_is_today(g_index_stamp) || age > 900L || (g_cat == CAT_NEW && !g_boot_probe_ok))
             stale_session = 1;
     }
+    if (!g_list_favs && g_page == 1 && bs_net_connected()) {
+        if (g_cat == CAT_NEW && (g_new_live_at <= 0.0 || g_now - g_new_live_at > 120.0))
+            stale_session = 1;
+        else if (g_cat == CAT_PSP_NEW &&
+                 (g_psp_new_live_at <= 0.0 || g_now - g_psp_new_live_at > 120.0))
+            stale_session = 1;
+    }
 
     if (!g_list_favs && g_cat != CAT_SEARCH && g_cat < 6 && have_catalog &&
         usable && !stale_session) {
@@ -2544,6 +2656,8 @@ static int load_list_page(void)
     g_last_bytes = g_html_real;
     g_has_next = bs_list_has_next(g_html, g_page);
     normalize_rows();
+    if (g_cat == CAT_PSP_NEW && g_page == 1 && g_row_count_all > 0)
+        psp_new_store(g_rows_all, g_row_count_all);
     if (g_cat >= 0 && g_cat < 6 && g_page == 1 && g_row_count_all > 0) {
         int merged;
         g_session_cat_fresh[g_cat] = 1;
@@ -2566,7 +2680,8 @@ static int load_list_page(void)
         }
     }
     apply_filter();
-    apply_sort();
+    if (!((g_cat == CAT_NEW || g_cat == CAT_PSP_NEW) && g_sort_mode == 2))
+        apply_sort();
     if (g_list_sel >= g_row_count) g_list_sel = g_row_count ? g_row_count - 1 : 0;
     g_scroll = 0;
     list_follow();
@@ -2592,6 +2707,7 @@ static void open_list(int cat, const char *title)
     g_cat = cat;
     g_plat = cat >= CAT_PSP_NEW ? BS_PLAT_PSP : BS_PLAT_VITA;
     g_list_favs = 0;
+    if (cat == CAT_NEW || cat == CAT_PSP_NEW) g_sort_mode = 2;
     g_page = 1;
     g_list_sel = 0;
     g_scroll = 0;
@@ -2898,32 +3014,106 @@ static void draw_download_card(void)
     ui_text_center(UI_W / 2, y + h - 14, 9.5f, C_FAINT, "O or X cancels the download");
 }
 
+static double g_inst_prom_t;
+
+static void install_read_ui(char *title, size_t tcap, char *file, size_t fcap,
+                            char *msg, size_t mcap, int *stage)
+{
+    if (g_inst_mtx >= 0) sceKernelLockMutex(g_inst_mtx, 1, NULL);
+    copy_str(title, tcap, g_install_title);
+    copy_str(file, fcap, g_install_file);
+    copy_str(msg, mcap, g_install_msg);
+    if (stage) *stage = g_install_stage;
+    if (g_inst_mtx >= 0) sceKernelUnlockMutex(g_inst_mtx, 1);
+}
+
 static void draw_install_overlay(void)
 {
-    float x = 190.0f, y = 140.0f, w = 580.0f, h = 150.0f;
+    float x = 180.0f, y = 132.0f, w = 600.0f, h = 180.0f;
+    float bx = x + 26.0f, by = y + 119.0f, bw = w - 102.0f;
+    int pct = 0, shown_pct;
+    float target, frac;
+    char title[64], file[256], msg[160], pbuf[16];
+
+    install_read_ui(title, sizeof(title), file, sizeof(file),
+                    msg, sizeof(msg), &pct);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    target = (float)pct / 100.0f;
+    if (pct >= 70 && pct < 95) {
+        double creep;
+        if (g_inst_prom_t <= 0.0) g_inst_prom_t = g_now;
+        creep = (g_now - g_inst_prom_t) * 0.025;
+        if (creep > 0.24) creep = 0.24;
+        if (creep > 0.0) target = 0.70f + (float)creep;
+    } else {
+        g_inst_prom_t = 0.0;
+    }
+    if (target > g_install_disp_frac) {
+        g_install_disp_frac += (target - g_install_disp_frac) * 0.25f;
+        if (target - g_install_disp_frac < 0.004f)
+            g_install_disp_frac = target;
+    }
+    frac = g_install_disp_frac;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    shown_pct = (pct >= 100) ? 100 : (int)(frac * 100.0f + 0.5f);
+    if (shown_pct > 99 && pct < 100) shown_pct = 99;
+
     ui_rect(0, 0, UI_W, UI_H, 0xAA000000);
     ui_shadow(x, y, w, h, 16.0f, 0x88000000);
     ui_round_rect(x, y, w, h, 16.0f, 0xFF33261A);
-    ui_text_bold(x + 26, y + 38, 17.0f, C_INK, "Installing VPK");
-    ui_text_clip(x + 26, y + 68, w - 52, 11.0f, C_MUTED, g_install_file);
-    ui_text_clip(x + 26, y + 96, w - 52, 11.0f, C_INK, g_install_msg);
-    ui_spinner(x + w - 62, y + h - 42, 16.0f, C_ACCENT, (float)(g_now * 5.0));
+    ui_text_bold(x + 26, y + 38, 17.0f, C_INK,
+                 title[0] ? title : "Installing package");
+    ui_text_clip(x + 26, y + 66, w - 52, 11.0f, C_MUTED, file);
+    ui_text_clip(x + 26, y + 92, w - 110, 11.0f, C_INK, msg);
+    snprintf(pbuf, sizeof(pbuf), "%d%%", shown_pct);
+    ui_text_right(x + w - 26, y + 92, 12.0f,
+                  pct >= 100 ? C_GOOD : C_ACCENT, pbuf);
+    ui_round_rect(bx, by, bw, 10.0f, 5.0f, 0xFF241A12);
+    if (frac > 0.0f) {
+        float fw = bw * frac;
+        if (fw < 10.0f) fw = 10.0f;
+        ui_round_rect(bx, by, fw, 10.0f, 5.0f,
+                      pct >= 100 ? C_GOOD : C_ACCENT);
+    }
+    ui_spinner(x + w - 42, y + 124, 14.0f,
+               pct >= 100 ? C_GOOD : C_ACCENT, (float)(g_now * 6.5));
     ui_text_center(UI_W / 2, y + h - 14, 9.5f, C_FAINT, "Do not turn off the Vita");
+}
+
+static void install_async_cb(int state, const char *msg)
+{
+    static uint64_t last_tick;
+    uint64_t now_us = sceKernelGetProcessTimeWide();
+    if (now_us - last_tick > 4000000ULL) {
+        last_tick = now_us;
+        if (g_settings.keep_awake > 0)
+            sceKernelPowerTick(g_settings.keep_awake == 2
+                                   ? SCE_KERNEL_POWER_TICK_DEFAULT
+                                   : SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+    }
+    if (g_inst_mtx >= 0) sceKernelLockMutex(g_inst_mtx, 1, NULL);
+    if (state < 0) {
+        if (msg) snprintf(g_install_err, sizeof(g_install_err), "%s", msg);
+    } else {
+        g_install_stage = state;
+        if (msg) snprintf(g_install_msg, sizeof(g_install_msg), "%s", msg);
+    }
+    if (g_inst_mtx >= 0) sceKernelUnlockMutex(g_inst_mtx, 1);
 }
 
 static void install_callback(int state, const char *msg)
 {
-    if (state < 0) {
-        if (msg) snprintf(g_install_err, sizeof(g_install_err), "%s", msg);
-        return;
-    }
-    g_install_stage = state;
-    if (msg) snprintf(g_install_msg, sizeof(g_install_msg), "%s", msg);
+    install_async_cb(state, msg);
+    if (g_inst_running || state < 0) return;
     g_now = now_sec();
     power_keep_alive();
     {
         static double last_draw;
-        if (g_now - last_draw > 0.1) {
+        static int prev_stage = -1;
+        if (state != prev_stage || g_now - last_draw > 0.03) {
+            prev_stage = state;
             last_draw = g_now;
             ui_tick();
             vita2d_start_drawing();
@@ -3011,6 +3201,182 @@ static void pin_record_installed(const char *path, const char *title_id)
         bs_pins_save(BS_PINS_PATH, g_pins, g_pin_n);
 }
 
+static void install_zip_bytes_cb(long long done, long long total, void *arg)
+{
+    const char *lbl = (const char *)arg;
+    int pct;
+    if (total > 0) {
+        pct = 10 + (int)((done * 82LL) / total);
+        if (pct < 10) pct = 10;
+        if (pct > 92) pct = 92;
+    } else {
+        pct = 50;
+    }
+    install_async_cb(pct, lbl ? lbl : "Extracting...");
+}
+
+static int copy_pkg_progress(const char *src, const char *dst, long long total_sz)
+{
+    FILE *fi, *fo;
+    char *buf;
+    size_t cap = 65536, n;
+    long long done = 0;
+    int last_pct = 10;
+    int err = 0;
+
+    install_async_cb(10, "Copying EBOOT.PBP...");
+    fi = fopen(src, "rb");
+    if (!fi) return -1;
+    fo = fopen(dst, "wb");
+    if (!fo) { fclose(fi); return -1; }
+    buf = (char *)malloc(cap);
+    if (!buf) {
+        cap = 16384;
+        buf = (char *)malloc(cap);
+        if (!buf) { fclose(fi); fclose(fo); remove(dst); return -1; }
+    }
+    while ((n = fread(buf, 1, cap, fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) {
+            err = -1;
+            break;
+        }
+        done += (long long)n;
+        if (total_sz > 0) {
+            int pct = 10 + (int)((done * 85LL) / total_sz);
+            if (pct > 95) pct = 95;
+            if (pct > last_pct) {
+                last_pct = pct;
+                install_async_cb(pct, "Copying EBOOT.PBP...");
+            }
+        }
+    }
+    if (ferror(fi)) err = -1;
+    free(buf);
+    fclose(fi);
+    if (fflush(fo) != 0) err = -1;
+    fclose(fo);
+    if (err != 0) remove(dst);
+    else install_async_cb(100, "Installation complete!");
+    return err;
+}
+
+static void psp_rmdir_iter(const char *root);
+
+static int install_worker_exec(void)
+{
+    const BsInstallJob *j = &g_inst_job;
+    if (j->kind == IJ_VPK)
+        return vpk_install(j->src, install_async_cb);
+    if (j->kind == IJ_PBP)
+        return copy_pkg_progress(j->src, j->dst, j->total_bytes);
+    if (j->kind == IJ_DATA_ZIP) {
+        int rc = zip_extract_ex(j->src, j->dst, NULL, install_zip_bytes_cb,
+                                (void *)"Extracting data files...");
+        if (rc == 0) install_async_cb(100, "Data files installed!");
+        return rc;
+    }
+    if (j->kind == IJ_PSP_ZIP) {
+        int rc;
+        if (j->stage[0]) {
+            char src_dir[512], eb[540];
+            struct stat st;
+            rc = zip_extract_ex(j->src, j->stage, NULL, install_zip_bytes_cb,
+                                (void *)"Extracting PSP game...");
+            if (rc == 0) {
+                if (snprintf(src_dir, sizeof(src_dir), "%s/%s", j->stage, j->pdir)
+                        >= (int)sizeof(src_dir) ||
+                    snprintf(eb, sizeof(eb), "%s/EBOOT.PBP", src_dir)
+                        >= (int)sizeof(eb) ||
+                    stat(eb, &st) != 0) {
+                    rc = -10;
+                } else {
+                    install_async_cb(95, "Finalizing PSP folder...");
+                    psp_rmdir_iter(j->dst);
+                    if (sceIoRename(src_dir, j->dst) < 0) rc = -11;
+                }
+            }
+            psp_rmdir_iter(j->stage);
+        } else {
+            rc = zip_extract_ex(j->src, j->dst, NULL, install_zip_bytes_cb,
+                                (void *)"Extracting PSP game...");
+        }
+        if (rc == 0) install_async_cb(100, "PSP game installed!");
+        return rc;
+    }
+    return -1;
+}
+
+static int install_worker_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    g_inst_rc = install_worker_exec();
+    __sync_synchronize();
+    g_inst_done = 1;
+    return 0;
+}
+
+static int install_run_job(const char *title, const char *label, const char *init_msg)
+{
+    SceUID tid;
+    if (g_inst_mtx >= 0) sceKernelLockMutex(g_inst_mtx, 1, NULL);
+    snprintf(g_install_title, sizeof(g_install_title), "%s", title ? title : "Installing");
+    snprintf(g_install_file, sizeof(g_install_file), "%s", label ? label : "");
+    snprintf(g_install_msg, sizeof(g_install_msg), "%s",
+             init_msg ? init_msg : "Preparing...");
+    g_install_err[0] = 0;
+    g_install_stage = 5;
+    if (g_inst_mtx >= 0) sceKernelUnlockMutex(g_inst_mtx, 1);
+
+    g_install_disp_frac = 0.05f;
+    g_inst_prom_t = 0.0;
+    g_inst_done = 0;
+    g_inst_rc = -1;
+    g_dl_active = 1;
+    g_inst_running = 1;
+
+    tid = sceKernelCreateThread("bs_install", install_worker_thread,
+                                0x10000102, 0x80000, 0, 0, NULL);
+    if (tid >= 0 && sceKernelStartThread(tid, 0, NULL) >= 0) {
+        while (!g_inst_done) {
+            g_now = now_sec();
+            power_keep_alive();
+            bg_poll_progress();
+            icons_tick();
+            ui_tick();
+            vita2d_start_drawing();
+            vita2d_clear_screen();
+            draw_current();
+            vita2d_end_drawing();
+            vita2d_swap_buffers();
+        }
+        sceKernelWaitThreadEnd(tid, NULL, NULL);
+        sceKernelDeleteThread(tid);
+        if (g_inst_rc == 0) {
+            double done_t = now_sec();
+            install_async_cb(100, "Installation complete!");
+            while (g_install_disp_frac < 0.995f || now_sec() - done_t < 0.40) {
+                g_now = now_sec();
+                bg_poll_progress();
+                icons_tick();
+                ui_tick();
+                vita2d_start_drawing();
+                vita2d_clear_screen();
+                draw_current();
+                vita2d_end_drawing();
+                vita2d_swap_buffers();
+            }
+        }
+    } else {
+        if (tid >= 0) sceKernelDeleteThread(tid);
+        g_inst_running = 0;
+        g_inst_rc = install_worker_exec();
+    }
+    g_inst_running = 0;
+    g_dl_active = 0;
+    return g_inst_rc;
+}
+
 static int install_pkg_file(const char *path, const char *label, int *keep_file, int launch)
 {
     char title_id[16];
@@ -3036,20 +3402,17 @@ static int install_pkg_file(const char *path, const char *label, int *keep_file,
         mkdir(BS_PACKAGES_DIR, 0777);
         sceIoMkdir(BS_PACKAGES_DIR, 0777);
     }
-    snprintf(g_install_file, sizeof(g_install_file), "%s", label);
-    snprintf(g_install_msg, sizeof(g_install_msg), "Extracting package...");
-    g_install_err[0] = 0;
-    g_install_stage = 5;
-    g_dl_active = 1;
+    memset(&g_inst_job, 0, sizeof(g_inst_job));
+    g_inst_job.kind = IJ_VPK;
+    snprintf(g_inst_job.src, sizeof(g_inst_job.src), "%s", path);
     install_log("install start: %s", path);
-    rc = vpk_install(path, install_callback);
-    g_dl_active = 0;
+    rc = install_run_job("Installing VPK", label, "Extracting package...");
     install_log("vpk_install rc=%d err=%s", rc, g_install_err);
     if (rc != 0) {
+        refresh_packages();
         if (g_install_err[0]) set_msg("VPK install failed: %s", g_install_err);
         else set_msg("VPK install failed (%d).", rc);
         toast("Install failed", label);
-        refresh_packages();
         return rc;
     }
     {
@@ -3058,6 +3421,13 @@ static int install_pkg_file(const char *path, const char *label, int *keep_file,
         if (tid_rc != 0) title_id[0] = 0;
     }
     pin_record_installed(path, title_id);
+    if (keep_file && *keep_file == 0) {
+        char side[320];
+        if (remove(path) == 0) refresh_packages();
+        if (snprintf(side, sizeof(side), "%s.sha", path) < (int)sizeof(side))
+            remove(side);
+    }
+    scan_installed();
     if (launch) {
         rc = vpk_launch_title(title_id);
         install_log("launch rc=%d id=%s", rc, title_id);
@@ -3072,13 +3442,6 @@ static int install_pkg_file(const char *path, const char *label, int *keep_file,
         toast("VPK installed", label);
         set_msg("Installed, but launch failed (%d).", rc);
     }
-    if (keep_file && *keep_file == 0) {
-        char side[320];
-        if (remove(path) == 0) refresh_packages();
-        if (snprintf(side, sizeof(side), "%s.sha", path) < (int)sizeof(side))
-            remove(side);
-    }
-    scan_installed();
     return rc;
 }
 
@@ -3188,18 +3551,6 @@ static int file_already_have(const char *path, const char *sha)
     return strcasecmp(buf, sha) == 0;
 }
 
-typedef struct {
-    int n;
-} DataExtract;
-
-static int data_extract_cb(const char *filename, void *arg)
-{
-    DataExtract *d = (DataExtract *)arg;
-    (void)filename;
-    if (d && (++d->n % 32) == 0) frame_loading("Installing data files");
-    return 0;
-}
-
 static int data_archive_check(const char *path, char *root, size_t cap,
                               long long *need, long long *freeb)
 {
@@ -3272,7 +3623,6 @@ static void data_prompt_open(const char *path, const char *label)
 static int install_data_zip(const char *path, const char *label)
 {
     char root[128];
-    DataExtract d;
     long long need = 0, freeb = 0;
     int rc;
     if (!path_ext_is(path, ".zip")) return -1;
@@ -3288,9 +3638,11 @@ static int install_data_zip(const char *path, const char *label)
         mkdir("ux0:data", 0777);
         sceIoMkdir("ux0:data", 0777);
     }
-    d.n = 0;
-    frame_loading("Installing data files");
-    rc = zip_extract(path, "ux0:data", data_extract_cb, &d);
+    memset(&g_inst_job, 0, sizeof(g_inst_job));
+    g_inst_job.kind = IJ_DATA_ZIP;
+    snprintf(g_inst_job.src, sizeof(g_inst_job.src), "%s", path);
+    snprintf(g_inst_job.dst, sizeof(g_inst_job.dst), "ux0:data");
+    rc = install_run_job("Installing data files", label, "Extracting data files...");
     if (rc != 0) {
         set_msg("Data extraction failed (%d).", rc);
         toast("Data not installed", label);
@@ -3478,8 +3830,12 @@ static int psp_install_pbp(const char *path, const char *label, const char *hint
     mkdir(dir, 0777);
     sceIoMkdir(dir, 0777);
     snprintf(dst, sizeof(dst), "%s/EBOOT.PBP", dir);
-    frame_loading("Installing PSP game");
-    if (copy_pkg_file(path, dst) != 0) {
+    memset(&g_inst_job, 0, sizeof(g_inst_job));
+    g_inst_job.kind = IJ_PBP;
+    snprintf(g_inst_job.src, sizeof(g_inst_job.src), "%s", path);
+    snprintf(g_inst_job.dst, sizeof(g_inst_job.dst), "%s", dst);
+    g_inst_job.total_bytes = (long long)st.st_size;
+    if (install_run_job("Installing PSP game", label, "Copying EBOOT.PBP...") != 0) {
         set_msg("PSP install failed while copying to %s.", dir);
         toast("PSP install failed", label);
         bs_log_write("PSP", "copy failed %s -> %s", path, dst);
@@ -3488,6 +3844,7 @@ static int psp_install_pbp(const char *path, const char *label, const char *hint
     bs_log_write("PSP", "installed %s -> %s", path, dst);
     mark_hist_installed_path(path);
     psp_scan_installed();
+    home_badges_refresh();
     toast("PSP game installed", folder);
     set_msg("Installed in %s. Open it from Adrenaline or ePSP.", dir);
     return 0;
@@ -3498,7 +3855,6 @@ static int psp_install_zip(const char *path, const char *label)
     char pdir[256], folder[40], target[340];
     int single = 0, rc;
     long long need = 0, freeb;
-    DataExtract d;
     size_t i, plen;
 
     rc = zip_has_pbp(path, pdir, sizeof(pdir), &single);
@@ -3519,24 +3875,21 @@ static int psp_install_zip(const char *path, const char *label)
         return -1;
     }
     psp_mkdirs();
+    memset(&g_inst_job, 0, sizeof(g_inst_job));
+    g_inst_job.kind = IJ_PSP_ZIP;
+    snprintf(g_inst_job.src, sizeof(g_inst_job.src), "%s", path);
     if (!pdir[0]) {
         psp_folder_name(path, folder, sizeof(folder));
         snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
         mkdir(target, 0777);
         sceIoMkdir(target, 0777);
-        d.n = 0;
-        frame_loading("Installing PSP game");
-        rc = zip_extract(path, target, data_extract_cb, &d);
+        snprintf(g_inst_job.dst, sizeof(g_inst_job.dst), "%s", target);
     } else if (single && !strchr(pdir, '/') && plen <= 48) {
         snprintf(target, sizeof(target), "%s", BS_PSP_GAME_DIR);
-        d.n = 0;
-        frame_loading("Installing PSP game");
-        rc = zip_extract(path, target, data_extract_cb, &d);
+        snprintf(g_inst_job.dst, sizeof(g_inst_job.dst), "%s", target);
     } else {
         const char *stage = "ux0:ptmp/psp";
         const char *leaf = strrchr(pdir, '/');
-        char src_dir[512], eb[540];
-        struct stat st;
         leaf = leaf ? leaf + 1 : pdir;
         psp_clean_folder(leaf, folder, sizeof(folder));
         mkdir("ux0:ptmp", 0777);
@@ -3544,22 +3897,12 @@ static int psp_install_zip(const char *path, const char *label)
         psp_rmdir_iter(stage);
         mkdir(stage, 0777);
         sceIoMkdir(stage, 0777);
-        d.n = 0;
-        frame_loading("Installing PSP game");
-        rc = zip_extract(path, stage, data_extract_cb, &d);
-        if (rc == 0) {
-            if (snprintf(src_dir, sizeof(src_dir), "%s/%s", stage, pdir) >= (int)sizeof(src_dir) ||
-                snprintf(eb, sizeof(eb), "%s/EBOOT.PBP", src_dir) >= (int)sizeof(eb) ||
-                stat(eb, &st) != 0) {
-                rc = -10;
-            } else {
-                snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
-                psp_rmdir_iter(target);
-                if (sceIoRename(src_dir, target) < 0) rc = -11;
-            }
-        }
-        psp_rmdir_iter(stage);
+        snprintf(target, sizeof(target), "%s/%s", BS_PSP_GAME_DIR, folder);
+        snprintf(g_inst_job.dst, sizeof(g_inst_job.dst), "%s", target);
+        snprintf(g_inst_job.pdir, sizeof(g_inst_job.pdir), "%s", pdir);
+        snprintf(g_inst_job.stage, sizeof(g_inst_job.stage), "%s", stage);
     }
+    rc = install_run_job("Installing PSP game", label, "Extracting PSP game...");
     if (rc != 0) {
         set_msg("PSP extraction failed (%d).", rc);
         toast("PSP install failed", label);
@@ -3569,6 +3912,7 @@ static int psp_install_zip(const char *path, const char *label)
     bs_log_write("PSP", "zip installed %s -> %s", path, target);
     mark_hist_installed_path(path);
     psp_scan_installed();
+    home_badges_refresh();
     toast("PSP game installed", label);
     set_msg("PSP game extracted to %s.", target);
     return 1;
@@ -3695,7 +4039,7 @@ static int bg_progress(void *ctx, long long done, long long total)
     BgDl *j = (BgDl *)ctx;
     j->done = (int)done;
     j->total = (int)total;
-    return j->pause_req ? 1 : 0;
+    return (j->pause_req || j->cancel_req) ? 1 : 0;
 }
 
 static int bg_worker(SceSize args, void *argp)
@@ -3703,9 +4047,13 @@ static int bg_worker(SceSize args, void *argp)
     BgDl *j = &g_bg;
     (void)args;
     (void)argp;
-    j->rc = bs_net_download(j->det.dl_url, j->part, bg_progress, j, j->sha);
+    j->rc = bs_net_download_cancel(j->det.dl_url, j->part, bg_progress, j,
+                                   &j->cancel_req, j->sha);
     if (j->rc == BS_DL_OK) j->state = DS_DONE;
-    else if (j->pause_req) j->state = DS_PAUSED;
+    else if (j->cancel_req || j->rc == BS_DL_CANCELLED) {
+        j->rc = BS_DL_CANCELLED;
+        j->state = DS_CANCELLED;
+    } else if (j->pause_req) j->state = DS_PAUSED;
     else j->state = DS_FAILED;
     bs_net_thread_cleanup();
     return 0;
@@ -3769,6 +4117,7 @@ static int start_download(const BsDetail *det, const char *forced_name, int ask,
     }
 
     memset(&g_bg, 0, sizeof(g_bg));
+    g_bg_cancel_remove = 0;
     g_bg.det = *det;
     snprintf(g_bg.name, sizeof(g_bg.name), "%s", det->name);
     snprintf(g_bg.file, sizeof(g_bg.file), "%s", fname);
@@ -3793,9 +4142,11 @@ static int start_download(const BsDetail *det, const char *forced_name, int ask,
     return 0;
 }
 
+static void bg_finish(void);
+
 static void bg_pause_toggle(void)
 {
-    if (!g_bg.active) return;
+    if (!g_bg.active || g_bg.cancel_req) return;
     if (g_bg.state == DS_RUNNING) {
         g_bg.pause_req = 1;
         set_msg("Pausing download...");
@@ -3811,6 +4162,24 @@ static void bg_pause_toggle(void)
             return;
         }
         set_msg("Download resumed.");
+    }
+}
+
+static void bg_cancel_download(int remove_item)
+{
+    if (!g_bg.active) return;
+    g_queue_running = 0;
+    if (remove_item) g_bg_cancel_remove = 1;
+    if (g_bg.thread >= 0 && g_bg.state == DS_RUNNING) {
+        g_bg.pause_req = 0;
+        g_bg.cancel_req = 1;
+        set_msg("Cancelling download...");
+    } else {
+        g_bg.rc = BS_DL_CANCELLED;
+        g_bg.state = DS_CANCELLED;
+        g_bg.cancel_req = 1;
+        g_bg.active = 0;
+        bg_finish();
     }
 }
 
@@ -4119,7 +4488,12 @@ static void bg_finish(void)
     if (rc != BS_DL_OK) {
         long dl_http = bs_net_last_http();
         int dl_curl = bs_net_last_curl();
-        if (rc == BS_DL_ERR_HTTP) {
+        if (rc == BS_DL_CANCELLED) {
+            remove(j->part);
+            set_msg("Download cancelled.");
+            toast("Download cancelled", j->file);
+            bs_log_write("DL", "cancelled %s", j->file);
+        } else if (rc == BS_DL_ERR_HTTP) {
             if (dl_http > 0) set_msg("Download failed: HTTP %ld.", dl_http);
             else set_msg("The server refused the download.");
         } else if (rc == BS_DL_ERR_IO) {
@@ -4139,11 +4513,26 @@ static void bg_finish(void)
                 set_msg("Download error: %s (curl %d).", bs_net_last_curl_err(), dl_curl);
             else set_msg("Connection failed. Check Wi-Fi and retry.");
         } else set_msg("Download failed (code %d).", rc);
-        toast("Download failed", j->file);
+        if (rc != BS_DL_CANCELLED) toast("Download failed", j->file);
     }
 
-    if (j->kind == DLK_QUEUE && j->slug[0])
-        queue_mark(j->slug, rc == BS_DL_OK ? Q_DONE : Q_FAILED, rc);
+    if (j->kind == DLK_QUEUE && j->slug[0]) {
+        if (rc == BS_DL_CANCELLED && g_bg_cancel_remove) {
+            int qi = bs_queue_find(g_queue, g_queue_n, j->slug);
+            if (qi >= 0) {
+                bs_queue_remove(g_queue, &g_queue_n, qi);
+                if (g_queue_sel >= g_queue_n) g_queue_sel = g_queue_n ? g_queue_n - 1 : 0;
+                if (g_queue_top > g_queue_sel) g_queue_top = g_queue_sel;
+            }
+            bs_queue_save(BS_QUEUE_PATH, g_queue, g_queue_n);
+        } else {
+            queue_mark(j->slug,
+                       rc == BS_DL_OK ? Q_DONE
+                                      : (rc == BS_DL_CANCELLED ? Q_INTERRUPTED : Q_FAILED),
+                       rc);
+        }
+    }
+    g_bg_cancel_remove = 0;
     refresh_packages();
     {
         BsHistItem hi;
@@ -4403,6 +4792,7 @@ static int index_build(void)
     int cat_ok[6] = {0, 0, 0, 0, 0, 0};
     long prev_stamp = g_index_stamp;
     int prev_complete = g_index_complete;
+    int new_seq = 0;
 
     if (net_ensure() != 0) return -1;
 
@@ -4429,10 +4819,15 @@ static int index_build(void)
                 break;
             }
             if (p == 1) cat_ok[c] = 1;
-            if (c == 0 && p == 1)
-                for (k = 0; k < g_index_n; k++) g_index[k].cats &= ~1u;
+            if (c == 0 && p == 1) {
+                for (k = 0; k < g_index_n; k++) {
+                    g_index[k].cats &= ~1u;
+                    g_index[k].ord = 0;
+                }
+            }
             for (i = 0; i < got; i++) {
                 int at = -1;
+                int ord_v = (c == 0) ? ++new_seq : 0;
                 for (j = 0; j < g_index_n; j++) {
                     if (strcmp(g_index[j].slug, g_rows[i].slug) == 0) {
                         at = j;
@@ -4443,11 +4838,13 @@ static int index_build(void)
                     BsRow tmp = g_rows[i];
                     tmp.cat = g_index[at].cat >= 0 ? g_index[at].cat : c;
                     tmp.cats = g_index[at].cats | (1u << c);
+                    tmp.ord = (c == 0) ? ord_v : g_index[at].ord;
                     g_index[at] = tmp;
                 } else if (g_index_n < BS_INDEX_MAX) {
                     g_index[g_index_n] = g_rows[i];
                     g_index[g_index_n].cat = c;
                     g_index[g_index_n].cats = 1u << c;
+                    g_index[g_index_n].ord = ord_v;
                     g_index_n++;
                     total++;
                 }
@@ -4510,7 +4907,7 @@ static int index_build(void)
 
 static int auto_sync_worker(SceSize args, void *argp)
 {
-    int c, p, k, fail = 0, timeout = 0, incomplete = 0;
+    int c, p, k, fail = 0, timeout = 0, incomplete = 0, new_seq = 0;
     double start = now_sec();
     (void)args;
     (void)argp;
@@ -4545,10 +4942,14 @@ static int auto_sync_worker(SceSize args, void *argp)
             }
             if (p == 1) {
                 g_sync_cat_ok[c] = 1;
-                for (k = 0; k < g_sync_n; k++) g_sync_rows[k].cats &= ~(1u << c);
+                for (k = 0; k < g_sync_n; k++) {
+                    g_sync_rows[k].cats &= ~(1u << c);
+                    if (c == 0) g_sync_rows[k].ord = 0;
+                }
             }
             for (i = 0; i < got; i++) {
                 int at = -1;
+                int ord_v = (c == 0) ? ++new_seq : 0;
                 for (j = 0; j < g_sync_n; j++) {
                     if (strcmp(g_sync_rows[j].slug, g_sync_page[i].slug) == 0) {
                         at = j;
@@ -4559,11 +4960,13 @@ static int auto_sync_worker(SceSize args, void *argp)
                     BsRow tmp = g_sync_page[i];
                     tmp.cat = g_sync_rows[at].cat >= 0 ? g_sync_rows[at].cat : c;
                     tmp.cats = g_sync_rows[at].cats | (1u << c);
+                    tmp.ord = (c == 0) ? ord_v : g_sync_rows[at].ord;
                     g_sync_rows[at] = tmp;
                 } else if (g_sync_n < BS_INDEX_MAX) {
                     g_sync_rows[g_sync_n] = g_sync_page[i];
                     g_sync_rows[g_sync_n].cat = c;
                     g_sync_rows[g_sync_n].cats = 1u << c;
+                    g_sync_rows[g_sync_n].ord = ord_v;
                     g_sync_n++;
                 }
             }
@@ -4636,6 +5039,7 @@ static void auto_sync_poll(void)
         memcpy(g_index, g_sync_rows, (size_t)g_sync_n * sizeof(BsRow));
         g_index_n = g_sync_n;
         g_index_stamp = time(NULL);
+        g_new_live_at = g_now;
         g_index_complete = 1;
         for (i = 0; i < 6; i++) g_session_cat_fresh[i] = 1;
         g_boot_probe_ok = 1;
@@ -4706,6 +5110,24 @@ static int catalog_probe_worker(SceSize args, void *argp)
     n = bs_parse_list((char *)buf, g_probe_rows, BS_MAX_ROWS);
     free(buf);
     g_probe_n = n > 0 ? n : 0;
+
+    buf = NULL;
+    len = 0;
+    code = 0;
+    bs_url_category_plat(url, sizeof(url), BS_PLAT_PSP, "new", 1);
+    if (bs_net_fetch_mem(url, &buf, &len, 384 * 1024, &code, 30) == 0 &&
+        code == 200 && buf && len > 0 && len < 384 * 1024) {
+        unsigned char *tmp = (unsigned char *)realloc(buf, len + 1);
+        if (tmp) {
+            int pn;
+            buf = tmp;
+            buf[len] = 0;
+            pn = bs_parse_list((char *)buf, g_probe_psp_rows, BS_MAX_ROWS);
+            g_probe_psp_n = pn > 0 ? pn : 0;
+        }
+    }
+    free(buf);
+
     __sync_synchronize();
     g_probe_state = 2;
     bs_net_thread_cleanup();
@@ -4725,6 +5147,10 @@ static void catalog_probe_poll(void)
             sceKernelWaitThreadEnd(g_probe_tid, NULL, NULL);
             sceKernelDeleteThread(g_probe_tid);
             g_probe_tid = -1;
+        }
+        if (!failed && g_probe_psp_n > 0) {
+            psp_new_store(g_probe_psp_rows, g_probe_psp_n);
+            g_probe_psp_n = 0;
         }
         if (!failed && g_probe_n > 0) {
             int merged = merge_live_rows(g_probe_rows, g_probe_n, CAT_NEW);
@@ -4833,6 +5259,25 @@ static int boot_worker(SceSize args, void *argp)
         g_boot_prog = 0.16f + 0.78f * ((float)(c + 1) / 6.0f);
     }
     g_boot_step = 7;
+    if (!g_boot_cancel && g_boot_rows) {
+        char url[512];
+        unsigned char *buf = NULL;
+        size_t len = 0;
+        long code = 0;
+        bs_url_category_plat(url, sizeof(url), BS_PLAT_PSP, "new", 1);
+        if (bs_net_fetch_mem_cancel(url, &buf, &len, 384 * 1024, &code, 15, &g_boot_cancel) == 0 &&
+            code == 200 && buf && len > 0 && len < 384 * 1024) {
+            unsigned char *tmp = (unsigned char *)realloc(buf, len + 1);
+            if (tmp) {
+                int n;
+                buf = tmp;
+                buf[len] = 0;
+                n = bs_parse_list((char *)buf, g_boot_rows + 6 * BS_MAX_ROWS, BS_MAX_ROWS);
+                g_boot_got[6] = n > 0 ? n : 0;
+            }
+        }
+        free(buf);
+    }
     g_boot_prog = 1.0f;
     bs_log_write("BOOT", "worker done cancel=%d rows=%d", (int)g_boot_cancel, got_any);
     __sync_synchronize();
@@ -4845,8 +5290,8 @@ out:
 static void boot_start(void)
 {
     int i;
-    g_boot_rows = (BsRow *)calloc(6 * BS_MAX_ROWS, sizeof(BsRow));
-    for (i = 0; i < 6; i++) g_boot_got[i] = 0;
+    g_boot_rows = (BsRow *)calloc(7 * BS_MAX_ROWS, sizeof(BsRow));
+    for (i = 0; i < 7; i++) g_boot_got[i] = 0;
     g_boot_step = 0;
     g_boot_prog = 0.05f;
     g_boot_disp_prog = 0.0f;
@@ -4903,6 +5348,8 @@ static void boot_poll(void)
                 merged += merge_live_rows(g_boot_rows + c * BS_MAX_ROWS, g_boot_got[c], c);
             }
         }
+        if (g_boot_got[6] > 0)
+            psp_new_store(g_boot_rows + 6 * BS_MAX_ROWS, g_boot_got[6]);
         g_boot_probe_done = 1;
         g_boot_probe_ok = (g_boot_got[0] > 0);
         g_probe_last = g_now;
@@ -5104,6 +5551,25 @@ static void draw_home(void)
             s = sub;
             snprintf(badge, sizeof(badge), "%d NEW", g_home_new_count);
             badge_col = C_ACCENT;
+        } else if (HOME[i].kind == HK_PSP) {
+            if (g_psp_new_count > 0) {
+                snprintf(sub, sizeof(sub),
+                         g_last_visit_ts > 0 ? "%d since last visit" : "%d recent releases",
+                         g_psp_new_count);
+                s = sub;
+                snprintf(badge, sizeof(badge), "%d NEW", g_psp_new_count);
+                badge_col = C_ACCENT;
+            } else if (g_psp_upd_count > 0) {
+                snprintf(sub, sizeof(sub),
+                         g_psp_upd_count == 1 ? "1 update ready" : "%d updates ready",
+                         g_psp_upd_count);
+                s = sub;
+                snprintf(badge, sizeof(badge), "%d UPD", g_psp_upd_count);
+                badge_col = C_HOT;
+            } else if (g_psp_scan_n > 0) {
+                snprintf(sub, sizeof(sub), "%d installed · Games & apps", g_psp_scan_n);
+                s = sub;
+            }
         } else if (HOME[i].kind == HK_UPDATES) {
             if (g_home_upd_count > 0) {
                 snprintf(sub, sizeof(sub),
@@ -5195,10 +5661,14 @@ static void open_psp_local(void)
 
 static void draw_psp(void)
 {
-    int i;
+    int i, local_pbp = 0;
     float x0 = 26.0f, y0 = 150.0f;
     float cw = 288.0f, ch = 86.0f;
     float gx = 14.0f, gy = 12.0f;
+
+    for (i = 0; i < g_pkg_n; i++) {
+        if (g_pkgs[i].kind == 3 && !g_pkgs[i].is_part) local_pbp++;
+    }
 
     draw_bg();
     draw_header();
@@ -5215,17 +5685,41 @@ static void draw_psp(void)
         int icon = ICON_FOLDER;
         const char *title = "Install local .pbp";
         const char *sub = "From ux0:pkgs · no network";
+        char subbuf[64], badge[24];
+        unsigned int badge_col = C_ACCENT;
+        float tw = cw - 80.0f;
+        badge[0] = 0;
         if (i < 6) {
             int cat = PSP_CATS[i];
             icon = CAT_ICONS[cat];
             title = CAT_NAMES[cat] + 4;
             sub = PSP_SUBS[i];
+            if (i == 0 && g_psp_new_count > 0) {
+                snprintf(subbuf, sizeof(subbuf),
+                         g_last_visit_ts > 0 ? "%d since last visit" : "%d recent releases",
+                         g_psp_new_count);
+                sub = subbuf;
+                snprintf(badge, sizeof(badge), "%d NEW", g_psp_new_count);
+                badge_col = C_ACCENT;
+            }
+        } else if (local_pbp > 0) {
+            snprintf(subbuf, sizeof(subbuf), "%d file%s in ux0:pkgs",
+                     local_pbp, local_pbp == 1 ? "" : "s");
+            sub = subbuf;
+            snprintf(badge, sizeof(badge), "%d PBP", local_pbp);
+            badge_col = C_CYAN;
         }
         ui_round_rect(x, y, cw, ch, 12.0f, sel ? C_CARD_HI : C_CARD);
         if (sel) ui_round_border(x, y, cw, ch, 12.0f, 1.5f, C_ACCENT, C_CARD_HI);
         ui_round_rect(x + 14, y + 23, 40, 40, 10.0f, C_PANEL2);
         ui_icon(icon, x + 23, y + 32, 22, C_ACCENT);
-        ui_text_clip_bold(x + 64, y + 31, cw - 80, 14.0f, C_INK, title);
+        if (badge[0]) {
+            float bw = ui_pill_width(18.0f, badge);
+            ui_pill(x + cw - bw - 12.0f, y + 12.0f, 18.0f, C_BG, badge_col, badge);
+            tw -= bw + 12.0f;
+            if (tw < 60.0f) tw = 60.0f;
+        }
+        ui_text_clip_bold(x + 64, y + 31, tw, 14.0f, C_INK, title);
         ui_text_clip(x + 64, y + 51, cw - 80, 10.0f, C_FAINT, sub);
     }
 
@@ -5357,7 +5851,9 @@ static void draw_list(void)
         if (g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP) {
             mname = g_search_online ? "Catalog" : "Web";
             mcol = g_search_online ? C_HOT : C_GOOD;
-        } else if (g_cat == CAT_NEW && !g_list_favs && g_home_new_count > 0) {
+        } else if (!g_list_favs &&
+                   ((g_cat == CAT_NEW && g_home_new_count > 0) ||
+                    (g_cat == CAT_PSP_NEW && g_psp_new_count > 0))) {
             mname = "Clear NEW";
             mcol = C_ACCENT;
         }
@@ -6291,6 +6787,10 @@ static void draw_queue(void)
         unsigned int pcol = g_settings.queue_power ? C_VIOLET : (g_settings.keep_awake ? C_CYAN : C_MUTED);
         float pw = ui_pill_width(18.0f, pm);
         ui_pill(UI_W - 22.0f - pw, 76.0f, 18.0f, C_BG, pcol, pm);
+        if (g_bg.active) {
+            float cw = ui_pill_width(18.0f, "Cancel DL");
+            ui_pill(UI_W - 22.0f - pw - 10.0f - cw, 76.0f, 18.0f, C_BG, C_HOT, "Cancel DL");
+        }
         queue_space_summary(&pend, &dsum, &peak);
         if (pend > 0 && (dsum > 0 || avail >= 0)) {
             char sb[96], sz1[32], sz2[32];
@@ -6941,14 +7441,18 @@ static void diag_run(void)
 {
     memset(&g_diag, 0, sizeof(g_diag));
     g_diag.curl_rc = -1;
-    if (net_ensure() != 0) {
-        snprintf(g_diag.err, sizeof(g_diag.err), "Network could not be initialised");
-        bs_log_write("DIAG", "net_ensure failed");
-        g_diag_open = 1;
-        return;
+    if (bs_net_ready()) {
+        frame_loading("Testing network");
+        bs_net_diag(bs_net_connected() ? (BS_STORE_HOST "/") : NULL, &g_diag);
+        if (!g_diag.wifi_connected)
+            snprintf(g_diag.err, sizeof(g_diag.err), "Wi-Fi not connected");
+    } else if (net_ensure() == 0) {
+        frame_loading("Testing network");
+        bs_net_diag(BS_STORE_HOST "/", &g_diag);
+    } else {
+        bs_net_diag(NULL, &g_diag);
+        snprintf(g_diag.err, sizeof(g_diag.err), "Wi-Fi not connected");
     }
-    frame_loading("Testing network");
-    bs_net_diag(BS_STORE_HOST "/", &g_diag);
     g_diag_open = 1;
 }
 
@@ -7543,21 +8047,13 @@ static void open_queue(void)
     g_screen = SCR_QUEUE;
 }
 
+static void update_boot_start(void);
+
 static void open_help(void)
 {
     g_help = 1;
-    if (bs_update_configured() && !g_update_state &&
-        g_upd_chk_tid < 0 && g_upd_chk_state == 0) {
-        int urc = 0;
-        if (net_ensure() == 0)
-            urc = bs_update_check(g_update_ver, sizeof(g_update_ver));
-        if (urc > 0) {
-            g_update_state = 2;
-            toast("Update available", g_update_ver);
-        } else if (urc == 0) {
-            g_update_state = 1;
-        }
-    }
+    if (bs_update_configured() && !g_update_state)
+        update_boot_start();
 }
 
 static int header_handle_touch(void)
@@ -7573,6 +8069,12 @@ static int header_handle_touch(void)
             g_screen = SCR_HOME;
             g_crumb[0] = 0;
         }
+        return 1;
+    }
+    if (g_bg.active && !g_dl_active && g_hdr_cancel_w > 0.0f &&
+        touch_in(g_hdr_cancel_x - 4.0f, 10.0f, g_hdr_cancel_w + 8.0f, 36.0f)) {
+        touch_consume();
+        bg_cancel_download(0);
         return 1;
     }
     for (i = 0; i < g_queue_n; i++) {
@@ -7804,7 +8306,9 @@ static void handle_list(void)
         float mx = fx;
         if (g_cat == CAT_SEARCH && !g_list_favs && g_plat != BS_PLAT_PSP)
             mname = g_search_online ? "Catalog" : "Web";
-        else if (g_cat == CAT_NEW && !g_list_favs && g_home_new_count > 0)
+        else if (!g_list_favs &&
+                 ((g_cat == CAT_NEW && g_home_new_count > 0) ||
+                  (g_cat == CAT_PSP_NEW && g_psp_new_count > 0)))
             mname = "Clear NEW";
         if (mname) {
             mw = 28.0f + (float)ui_text_width(11.0f, mname) + 10.0f;
@@ -7902,7 +8406,8 @@ static void handle_list(void)
             load_list_page();
         } else {
             apply_filter();
-            apply_sort();
+            if (!((g_cat == CAT_NEW || g_cat == CAT_PSP_NEW) && g_sort_mode == 2))
+                apply_sort();
         }
         list_follow();
         toast("Filter", FILTER_NAMES[g_filter]);
@@ -7913,6 +8418,9 @@ static void handle_list(void)
         if (g_list_local && !g_list_favs) {
             g_page = 1;
             load_list_page();
+        } else if (!g_list_favs && (g_cat == CAT_NEW || g_cat == CAT_PSP_NEW) &&
+                   g_sort_mode == 2) {
+            apply_filter();
         } else apply_sort();
         list_follow();
         toast("Sort", SORT_NAMES[g_sort_mode]);
@@ -7925,7 +8433,7 @@ static void handle_list(void)
             toast("Search source", g_search_online ? "Brewology Web" : "Local Catalog");
             load_list_page();
             list_follow();
-        } else if (g_cat == CAT_NEW && !g_list_favs) {
+        } else if ((g_cat == CAT_NEW || g_cat == CAT_PSP_NEW) && !g_list_favs) {
             seen_mark_all_new();
             home_badges_refresh();
             toast("New releases", "Marked all as read");
@@ -8708,6 +9216,14 @@ static void handle_queue(void)
                                     ? "NIGHT SLEEP"
                                     : (g_settings.keep_awake ? "KEEP AWAKE" : "NORMAL POWER"));
         float pw = ui_pill_width(18.0f, pm);
+        if (g_bg.active) {
+            float cw = ui_pill_width(18.0f, "Cancel DL");
+            if (touch_in(UI_W - 22.0f - pw - 10.0f - cw - 6.0f, 70.0f, cw + 12.0f, 30.0f)) {
+                touch_consume();
+                bg_cancel_download(0);
+                return;
+            }
+        }
         if (touch_in(UI_W - 22.0f - pw - 6.0f, 70.0f, pw + 12.0f, 30.0f)) {
             g_settings.queue_power = (g_settings.queue_power + 1) % 3;
             bs_settings_save(BS_SETTINGS_PATH, &g_settings);
@@ -8786,13 +9302,17 @@ static void handle_queue(void)
             queue_start(g_queue_sel, 1);
         }
         if ((pressed(SCE_CTRL_TRIANGLE) || vbtn == SCE_CTRL_TRIANGLE) && g_queue_n > 0) {
-            char nm[160];
-            snprintf(nm, sizeof(nm), "%s", g_queue[g_queue_sel].det.name);
-            bs_queue_remove(g_queue, &g_queue_n, g_queue_sel);
-            bs_queue_save(BS_QUEUE_PATH, g_queue, g_queue_n);
-            if (g_queue_sel >= g_queue_n) g_queue_sel = g_queue_n ? g_queue_n - 1 : 0;
-            if (g_queue_top > g_queue_sel) g_queue_top = g_queue_sel;
-            toast("Removed from queue", nm);
+            if (g_bg.active && g_queue[g_queue_sel].state == Q_ACTIVE) {
+                bg_cancel_download(1);
+            } else {
+                char nm[160];
+                snprintf(nm, sizeof(nm), "%s", g_queue[g_queue_sel].det.name);
+                bs_queue_remove(g_queue, &g_queue_n, g_queue_sel);
+                bs_queue_save(BS_QUEUE_PATH, g_queue, g_queue_n);
+                if (g_queue_sel >= g_queue_n) g_queue_sel = g_queue_n ? g_queue_n - 1 : 0;
+                if (g_queue_top > g_queue_sel) g_queue_top = g_queue_sel;
+                toast("Removed from queue", nm);
+            }
         }
         if (pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE) {
             int r = bs_queue_clear_finished(g_queue, &g_queue_n);
@@ -8800,7 +9320,13 @@ static void handle_queue(void)
             if (g_queue_sel >= g_queue_n) g_queue_sel = g_queue_n ? g_queue_n - 1 : 0;
             set_msg("Removed %d finished items.", r);
         }
-        if (pressed(SCE_CTRL_START) || vbtn == SCE_CTRL_START) queue_run_all();
+        if (pressed(SCE_CTRL_START) || vbtn == SCE_CTRL_START) {
+            if (g_bg.active) {
+                if (vbtn == SCE_CTRL_START) bg_pause_toggle();
+            } else {
+                queue_run_all();
+            }
+        }
     } else {
         if (!vbtn && g_touch_tap && g_hist_n > 0) {
             int i;
@@ -8838,6 +9364,8 @@ static void handle_queue(void)
             toast("Removed from history", nm);
         }
     }
+    if (g_bg.active && dpad_pressed(SCE_CTRL_LEFT))
+        bg_cancel_download(0);
     if ((pressed(SCE_CTRL_SELECT) && !(g_pad.buttons & SCE_CTRL_START)) ||
         vbtn == SCE_CTRL_SELECT)
         cleanup_prompt();
@@ -9199,12 +9727,22 @@ static int copy_pkg_file(const char *src, const char *dst)
     if (!fi) return -1;
     fo = fopen(dst, "wb");
     if (!fo) { fclose(fi); return -1; }
-    buf = malloc(16384);
-    if (!buf) { fclose(fi); fclose(fo); remove(dst); return -1; }
-    while ((n = fread(buf, 1, 16384, fi)) > 0) {
-        if (fwrite(buf, 1, n, fo) != n) {
-            err = -1;
-            break;
+    buf = malloc(65536);
+    if (!buf) {
+        buf = malloc(16384);
+        if (!buf) { fclose(fi); fclose(fo); remove(dst); return -1; }
+        while ((n = fread(buf, 1, 16384, fi)) > 0) {
+            if (fwrite(buf, 1, n, fo) != n) {
+                err = -1;
+                break;
+            }
+        }
+    } else {
+        while ((n = fread(buf, 1, 65536, fi)) > 0) {
+            if (fwrite(buf, 1, n, fo) != n) {
+                err = -1;
+                break;
+            }
         }
     }
     if (ferror(fi)) err = -1;
@@ -9269,8 +9807,11 @@ static void self_update_install(void)
                  BS_PACKAGES_DIR, g_update_ver);
         if (copy_pkg_file(BS_UPDATER_VPK, upd_vpk) == 0) {
             int urc;
-            install_callback(5, "Installing updater...");
-            urc = vpk_install(upd_vpk, install_callback);
+            memset(&g_inst_job, 0, sizeof(g_inst_job));
+            g_inst_job.kind = IJ_VPK;
+            snprintf(g_inst_job.src, sizeof(g_inst_job.src), "%s", upd_vpk);
+            urc = install_run_job("Updating BrewStore", "updater.vpk",
+                                  "Installing updater...");
             remove(upd_vpk);
             if (urc == 0) {
                 int qi;
@@ -9545,6 +10086,7 @@ int main(void)
     sceCommonDialogSetConfigParam(&(SceCommonDialogConfigParam){0});
     vita2d_init_advanced(4 * 1024 * 1024);
     vita2d_set_clear_color(0xFF18120E);
+    g_inst_mtx = sceKernelCreateMutex("bs_inst_mtx", 0, 0, NULL);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
     ui_init();
@@ -9816,6 +10358,10 @@ int main(void)
     icons_shutdown();
     bs_shots_shutdown();
     bs_net_shutdown();
+    if (g_inst_mtx >= 0) {
+        sceKernelDeleteMutex(g_inst_mtx);
+        g_inst_mtx = -1;
+    }
     vita2d_wait_rendering_done();
     if (g_logo) vita2d_free_texture(g_logo);
     free(g_html);

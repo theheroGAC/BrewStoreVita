@@ -532,7 +532,10 @@ int bs_parse_list(const char *html, BsRow *rows, int max_rows)
                     copy_span(r->icon, sizeof(r->icon), s, e);
             }
         }
-        if (r->slug[0] && r->name[0]) count++;
+        if (r->slug[0] && r->name[0]) {
+            r->ord = count + 1;
+            count++;
+        }
         p = row + 10;
     }
     return count;

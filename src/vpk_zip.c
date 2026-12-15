@@ -47,7 +47,7 @@ static void create_parent_dirs(char *path) {
     }
 }
 
-int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(const char *filename, void *arg), void *arg) {
+int zip_extract_ex(const char *zipname, const char *dir, int (*on_extract_entry)(const char *filename, void *arg), ZipProgressBytesFn on_bytes, void *arg) {
     if (!zipname || !dir) return -1;
 
     int err = 0;
@@ -55,18 +55,38 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
     if (!z) return -2;
 
     zip_int64_t num_entries = zip_get_num_entries(z, 0);
-    char *buf = (char *)malloc(16384);
+    long long total_bytes = 0;
+    long long done_bytes = 0;
+    long long last_report = 0;
+    size_t io_cap = 131072;
+    char *buf = (char *)malloc(io_cap);
+    char *last_dir = (char *)calloc(1, 512);
     if (!buf) {
+        io_cap = 32768;
+        buf = (char *)malloc(io_cap);
+    }
+    if (!buf || !last_dir) {
+        free(buf);
+        free(last_dir);
         zip_close(z);
         return -9;
     }
+    if (on_bytes) {
+        for (zip_int64_t j = 0; j < num_entries; j++) {
+            zip_stat_t sb;
+            if (zip_stat_index(z, j, 0, &sb) == 0 && sb.size > 0)
+                total_bytes += (long long)sb.size;
+        }
+        on_bytes(0, total_bytes, arg);
+    }
 
     for (zip_int64_t i = 0; i < num_entries; i++) {
-        sceKernelPowerTick(0);
         zip_stat_t sb;
+        if ((i & 15) == 0) sceKernelPowerTick(0);
         if (zip_stat_index(z, i, 0, &sb) == 0) {
             const char* filename = sb.name;
             if (!filename || !is_safe_entry_path(filename)) {
+                free(last_dir);
                 free(buf);
                 zip_close(z);
                 return -6;
@@ -75,6 +95,7 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
             char target_path[512];
             int target_len = snprintf(target_path, sizeof(target_path), "%s/%s", dir, filename);
             if (target_len < 0 || (size_t)target_len >= sizeof(target_path)) {
+                free(last_dir);
                 free(buf);
                 zip_close(z);
                 return -7;
@@ -84,10 +105,30 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
             if (flen > 0 && (filename[flen - 1] == '/' || filename[flen - 1] == '\\')) {
                 create_parent_dirs(target_path);
                 sceIoMkdir(target_path, 0777);
+                last_dir[0] = 0;
             } else {
-                create_parent_dirs(target_path);
+                size_t dlen = 0;
+                const char *q = target_path + target_len;
+                while (q > target_path) {
+                    q--;
+                    if (*q == '/' || *q == '\\') {
+                        dlen = (size_t)(q - target_path);
+                        break;
+                    }
+                }
+                if (dlen == 0 || dlen >= 512 || last_dir[dlen] != 0 ||
+                    strncmp(last_dir, target_path, dlen) != 0) {
+                    create_parent_dirs(target_path);
+                    if (dlen > 0 && dlen < 512) {
+                        memcpy(last_dir, target_path, dlen);
+                        last_dir[dlen] = 0;
+                    } else {
+                        last_dir[0] = 0;
+                    }
+                }
                 zip_file_t *zf = zip_fopen_index(z, i, 0);
                 if (!zf) {
+                    free(last_dir);
                     free(buf);
                     zip_close(z);
                     return -5;
@@ -95,23 +136,40 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
 
                 SceUID out_fd = sceIoOpen(target_path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
                 if (out_fd >= 0) {
-                    zip_int64_t read_bytes;
+                    zip_int64_t read_bytes = 0;
+                    size_t off = 0;
                     int werr = 0;
-                    while ((read_bytes = zip_fread(zf, buf, 16384)) > 0) {
-                        if (sceIoWrite(out_fd, buf, (SceSize)read_bytes) != (SceSSize)read_bytes) {
+                    while ((read_bytes = zip_fread(zf, buf + off, io_cap - off)) > 0) {
+                        off += (size_t)read_bytes;
+                        done_bytes += (long long)read_bytes;
+                        if (on_bytes && done_bytes - last_report >= 262144) {
+                            last_report = done_bytes;
+                            on_bytes(done_bytes, total_bytes, arg);
+                        }
+                        if (off >= io_cap) {
+                            if (sceIoWrite(out_fd, buf, (SceSize)off) != (SceSSize)off) {
+                                werr = 1;
+                                break;
+                            }
+                            off = 0;
+                        }
+                    }
+                    if (!werr && read_bytes >= 0 && off > 0) {
+                        if (sceIoWrite(out_fd, buf, (SceSize)off) != (SceSSize)off) {
                             werr = 1;
-                            break;
                         }
                     }
                     sceIoClose(out_fd);
                     if (werr || read_bytes < 0) {
                         zip_fclose(zf);
+                        free(last_dir);
                         free(buf);
                         zip_close(z);
                         return werr ? -8 : -3;
                     }
                 } else {
                     zip_fclose(zf);
+                    free(last_dir);
                     free(buf);
                     zip_close(z);
                     return -4;
@@ -125,9 +183,16 @@ int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(co
         }
     }
 
+    if (on_bytes)
+        on_bytes(total_bytes > 0 ? total_bytes : done_bytes, total_bytes, arg);
+    free(last_dir);
     free(buf);
     zip_close(z);
     return 0;
+}
+
+int zip_extract(const char *zipname, const char *dir, int (*on_extract_entry)(const char *filename, void *arg), void *arg) {
+    return zip_extract_ex(zipname, dir, on_extract_entry, NULL, arg);
 }
 
 int zip_uncompressed_size(const char *zipname, long long *out) {

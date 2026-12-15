@@ -51,6 +51,9 @@ typedef int (*BsProgressFn)(void *ctx, long long done, long long total);
 int bs_net_download(const char *url, const char *part_path,
                     BsProgressFn progress, void *progress_ctx,
                     char sha_hex_out[65]);
+int bs_net_download_cancel(const char *url, const char *part_path,
+                           BsProgressFn progress, void *progress_ctx,
+                           volatile int *cancel, char sha_hex_out[65]);
 long bs_net_last_http(void);
 int bs_net_last_curl(void);
 const char *bs_net_last_curl_err(void);

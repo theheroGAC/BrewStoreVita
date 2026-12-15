@@ -517,7 +517,7 @@ int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
     CURL *c;
     CURLcode rc;
     struct curl_slist *hdr = NULL;
-    if (!bs_net_ready() || !url || !buf || cap < 2) return -1;
+    if (!bs_net_ready() || !bs_net_connected() || !url || !buf || cap < 2) return -1;
     if (cancel && *cancel) return -3;
     mem.buf = buf; mem.len = 0; mem.cap = cap; mem.over = 0;
     buf[0] = 0;
@@ -580,7 +580,7 @@ int bs_net_fetch_mem_cancel(const char *url, unsigned char **out, size_t *len_ou
     GrowBuf mem;
     CURL *c;
     CURLcode rc;
-    if (!bs_net_ready() || !url || !out || !len_out || cap == 0) return -1;
+    if (!bs_net_ready() || !bs_net_connected() || !url || !out || !len_out || cap == 0) return -1;
     *out = NULL;
     *len_out = 0;
     if (cancel && *cancel) return -3;
@@ -636,6 +636,7 @@ typedef struct {
     long http_code;
     BsProgressFn progress;
     void *progress_ctx;
+    volatile int *cancel_flag;
     int cancel;
 } DlState;
 
@@ -688,7 +689,7 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     if (dltotal >= 0) d->cl_seen = (long long)dltotal;
     total = dltotal > 0 ? d->base + (long long)dltotal : -1;
     if (total > BS_DL_HARD_CAP) { d->cap_hit = 1; return 1; }
-    if (g_abort_all) { d->cancel = 1; return 1; }
+    if (g_abort_all || (d->cancel_flag && *d->cancel_flag)) { d->cancel = 1; return 1; }
     if (d->progress &&
         d->progress(d->progress_ctx, d->base + (long long)dlnow, total))
         d->cancel = 1;
@@ -762,19 +763,19 @@ static int dl_is_transient(CURLcode rc)
            rc == CURLE_HTTP2;
 }
 
-static int dl_retry_wait(void)
+static int dl_retry_wait(const volatile int *cancel)
 {
     int i;
     for (i = 0; i < 10; i++) {
-        if (g_abort_all) return -1;
+        if (g_abort_all || (cancel && *cancel)) return -1;
         sceKernelDelayThread(100000);
     }
     return 0;
 }
 
-int bs_net_download(const char *url, const char *part_path,
-                    BsProgressFn progress, void *progress_ctx,
-                    char sha_hex_out[65])
+int bs_net_download_cancel(const char *url, const char *part_path,
+                           BsProgressFn progress, void *progress_ctx,
+                           volatile int *cancel, char sha_hex_out[65])
 {
     DlState d;
     CURL *c;
@@ -788,10 +789,13 @@ int bs_net_download(const char *url, const char *part_path,
     g_dl_curl = 0;
     g_dl_errno = 0;
     g_dl_curl_err[0] = 0;
-    if (!bs_net_ready() || !url || !part_path || !sha_hex_out) return BS_DL_ERR_TRANSPORT;
+    if (cancel && *cancel) return BS_DL_CANCELLED;
+    if (!bs_net_ready() || !bs_net_connected() || !url || !part_path || !sha_hex_out)
+        return BS_DL_ERR_TRANSPORT;
     memset(&d, 0, sizeof(d));
     d.progress = progress;
     d.progress_ctx = progress_ctx;
+    d.cancel_flag = cancel;
     d.cl_seen = -1;
     bs_sha256_init(&d.sha);
     d.base = 0;
@@ -805,6 +809,7 @@ int bs_net_download(const char *url, const char *part_path,
     }
 
     for (attempt = 0; attempt < max_attempts; attempt++) {
+        if (cancel && *cancel) return BS_DL_CANCELLED;
         if (attempt > 0) {
             long long have = -1;
             if (stat(part_path, &st) == 0 && st.st_size > 0)
@@ -837,7 +842,7 @@ int bs_net_download(const char *url, const char *part_path,
             g_dl_errno = errno;
             return BS_DL_ERR_OPEN;
         }
-        c = easy_acquire(url, 1800L, NULL);
+        c = easy_acquire(url, 1800L, cancel);
         if (!c) { fclose(d.f); return BS_DL_ERR_TRANSPORT; }
         curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https,http");
         curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "https,http");
@@ -877,7 +882,7 @@ int bs_net_download(const char *url, const char *part_path,
                 d.io_errno = errno;
             }
         }
-        if (d.cancel) return BS_DL_CANCELLED;
+        if (d.cancel || (cancel && *cancel)) return BS_DL_CANCELLED;
         if (d.io_error || d.io_errno) {
             g_dl_errno = d.io_errno;
             return BS_DL_ERR_IO;
@@ -892,7 +897,7 @@ int bs_net_download(const char *url, const char *part_path,
         if (d.cap_hit) return BS_DL_ERR_SIZE;
         if (rc != CURLE_OK) {
             if (attempt + 1 < max_attempts && dl_is_transient(rc)) {
-                if (dl_retry_wait() != 0) return BS_DL_CANCELLED;
+                if (dl_retry_wait(cancel) != 0) return BS_DL_CANCELLED;
                 continue;
             }
             return BS_DL_ERR_TRANSPORT;
@@ -912,7 +917,7 @@ int bs_net_download(const char *url, const char *part_path,
         if (d.base == 0 && d.http_code != 200) {
             if (attempt + 1 < max_attempts &&
                 (d.http_code == 429 || d.http_code >= 500)) {
-                if (dl_retry_wait() != 0) return BS_DL_CANCELLED;
+                if (dl_retry_wait(cancel) != 0) return BS_DL_CANCELLED;
                 continue;
             }
             return BS_DL_ERR_HTTP;
@@ -929,6 +934,14 @@ int bs_net_download(const char *url, const char *part_path,
     bs_log_write("DL", "fail curl=%d http=%ld errno=%d msg=%s url=%.80s",
                  g_dl_curl, g_dl_http, g_dl_errno, g_dl_curl_err, url);
     return BS_DL_ERR_TRANSPORT;
+}
+
+int bs_net_download(const char *url, const char *part_path,
+                    BsProgressFn progress, void *progress_ctx,
+                    char sha_hex_out[65])
+{
+    return bs_net_download_cancel(url, part_path, progress, progress_ctx,
+                                  NULL, sha_hex_out);
 }
 
 static size_t diag_discard(void *ptr, size_t size, size_t nmemb, void *userdata)
@@ -974,7 +987,7 @@ void bs_net_diag(const char *test_url, BsNetDiag *out)
         }
     }
 
-    if (bs_net_ready() && test_url && test_url[0]) {
+    if (bs_net_ready() && out->wifi_connected && test_url && test_url[0]) {
         CURL *c = easy_acquire(test_url, 15L, NULL);
         if (c) {
             CURLcode rc;

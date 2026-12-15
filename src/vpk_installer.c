@@ -63,22 +63,80 @@ static int unloadScePaf(void) {
 }
 
 static void remove_dir_recursive(const char* path) {
-    SceUID dfd = sceIoDopen(path);
-    if (dfd < 0) return;
-    SceIoDirent dir;
-    memset(&dir, 0, sizeof(dir));
-    while (sceIoDread(dfd, &dir) > 0) {
-        if (strcmp(dir.d_name, ".") == 0 || strcmp(dir.d_name, "..") == 0) continue;
-        char subpath[512];
-        snprintf(subpath, sizeof(subpath), "%s/%s", path, dir.d_name);
-        if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
-            remove_dir_recursive(subpath);
+    typedef struct {
+        char *path;
+        int visited;
+    } RmNode;
+    RmNode *stk;
+    int top = 0, cap = 64;
+    SceUID test;
+    size_t plen;
+
+    if (!path || !path[0]) return;
+    test = sceIoDopen(path);
+    if (test < 0) return;
+    sceIoDclose(test);
+
+    stk = (RmNode *)malloc((size_t)cap * sizeof(RmNode));
+    if (!stk) return;
+    plen = strlen(path);
+    stk[0].path = (char *)malloc(plen + 1);
+    if (!stk[0].path) {
+        free(stk);
+        return;
+    }
+    memcpy(stk[0].path, path, plen + 1);
+    stk[0].visited = 0;
+    top = 1;
+
+    while (top > 0) {
+        RmNode *cur = &stk[top - 1];
+        if (!cur->visited) {
+            SceUID dfd = sceIoDopen(cur->path);
+            cur->visited = 1;
+            if (dfd >= 0) {
+                SceIoDirent dir;
+                memset(&dir, 0, sizeof(dir));
+                while (sceIoDread(dfd, &dir) > 0) {
+                    char subpath[512];
+                    int slen;
+                    if (strcmp(dir.d_name, ".") == 0 || strcmp(dir.d_name, "..") == 0)
+                        continue;
+                    slen = snprintf(subpath, sizeof(subpath), "%s/%s",
+                                    cur->path, dir.d_name);
+                    if (slen < 0 || (size_t)slen >= sizeof(subpath)) continue;
+                    if (SCE_S_ISDIR(dir.d_stat.st_mode)) {
+                        char *dup;
+                        if (top >= cap) {
+                            int ncap = cap * 2;
+                            RmNode *ns;
+                            if (ncap > 4096) break;
+                            ns = (RmNode *)realloc(stk, (size_t)ncap * sizeof(RmNode));
+                            if (!ns) break;
+                            stk = ns;
+                            cap = ncap;
+                            cur = &stk[top - 1];
+                        }
+                        dup = (char *)malloc((size_t)slen + 1);
+                        if (dup) {
+                            memcpy(dup, subpath, (size_t)slen + 1);
+                            stk[top].path = dup;
+                            stk[top].visited = 0;
+                            top++;
+                        }
+                    } else {
+                        sceIoRemove(subpath);
+                    }
+                }
+                sceIoDclose(dfd);
+            }
         } else {
-            sceIoRemove(subpath);
+            top--;
+            sceIoRmdir(stk[top].path);
+            free(stk[top].path);
         }
     }
-    sceIoDclose(dfd);
-    sceIoRmdir(path);
+    free(stk);
 }
 
 static int getSfoString(const void* buffer, size_t buf_len, const char* name,
@@ -311,13 +369,34 @@ static int find_install_dir(const char* base_dir, char* real_install_dir, size_t
 typedef struct {
     InstallProgressCallback cb;
     int n;
+    int last_pct;
 } ExtractCtx;
 
 static int extract_progress(const char *filename, void *arg) {
     ExtractCtx *c = arg;
     (void)filename;
-    if (c && c->cb && (++c->n % 16) == 0) c->cb(15, "Extracting package...");
+    if (c && c->cb && (++c->n % 64) == 0 && c->last_pct < 65) {
+        c->last_pct = c->last_pct < 60 ? c->last_pct + 1 : c->last_pct;
+        c->cb(c->last_pct, "Extracting package...");
+    }
     return 0;
+}
+
+static void extract_bytes_progress(long long done, long long total, void *arg) {
+    ExtractCtx *c = (ExtractCtx *)arg;
+    int pct;
+    if (!c || !c->cb) return;
+    if (total > 0) {
+        pct = 10 + (int)((done * 55LL) / total);
+        if (pct < 10) pct = 10;
+        if (pct > 65) pct = 65;
+    } else {
+        pct = c->last_pct < 60 ? c->last_pct + 1 : 60;
+    }
+    if (pct > c->last_pct) {
+        c->last_pct = pct;
+        c->cb(pct, "Extracting package...");
+    }
 }
 
 int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
@@ -328,10 +407,12 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
     sceIoMkdir("ux0:ptmp", 0777);
     sceIoMkdir(TEMP_INSTALL_DIR, 0777);
 
-    if (callback) callback(10, "Step1: Extracting VPK...");
+    if (callback) callback(10, "Extracting package...");
     ec.cb = callback;
     ec.n = 0;
-    int extract_res = zip_extract(vpk_path, TEMP_INSTALL_DIR, extract_progress, &ec);
+    ec.last_pct = 10;
+    int extract_res = zip_extract_ex(vpk_path, TEMP_INSTALL_DIR,
+                                     extract_progress, extract_bytes_progress, &ec);
     if (extract_res < 0) {
         char err[160];
         const char *why = "unknown error";
@@ -374,12 +455,13 @@ int vpk_install(const char* vpk_path, InstallProgressCallback callback) {
     }
 
     if (title_id[0] != '\0') {
-        if (callback) callback(40, "Preparing install/update...");
+        if (callback) callback(67, "Preparing install/update...");
     }
 
-    if (callback) callback(60, "Promoting package...");
+    if (callback) callback(70, "Promoting package...");
     int res = promoteApp(install_path);
 
+    if (res == 0 && callback) callback(95, "Cleaning temp...");
     remove_dir_recursive(TEMP_INSTALL_DIR);
 
     if (res < 0) {

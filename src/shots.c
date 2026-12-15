@@ -243,7 +243,7 @@ static int pf_worker(SceSize args, void *argp)
             sceKernelDelayThread(40000);
             continue;
         }
-        if (shot_cached(slug, index) || !bs_net_ready()) continue;
+        if (shot_cached(slug, index) || !bs_net_ready() || !bs_net_connected()) continue;
         ensure_dirs(slug);
         sceKernelLockMutex(g_pf_lock, 1, NULL);
         snprintf(g_pf_busy_slug, sizeof(g_pf_busy_slug), "%s", slug);
@@ -290,7 +290,7 @@ void bs_shots_init(void)
 
 void bs_shots_shutdown(void)
 {
-    SceUInt timeout = 3000000;
+    SceUInt timeout = 15000000;
     int rc;
 
     if (!g_pf_run) return;
