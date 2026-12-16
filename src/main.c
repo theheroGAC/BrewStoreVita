@@ -164,6 +164,10 @@ static volatile int g_boot_cancel;
 static volatile int g_boot_step;
 static volatile float g_boot_prog;
 static float g_boot_disp_prog;
+static char g_boot_detail[96];
+static double g_boot_draw_at;
+static int g_boot_scan_active;
+static int g_boot_scan_skip;
 static BsRow *g_boot_rows;
 static int g_boot_got[7];
 static volatile int g_boot_offline;
@@ -2043,11 +2047,54 @@ static int psp_installed_ver(const char *slug, const char *name,
     return 1;
 }
 
+static void draw_boot(void);
+static void power_keep_alive(void);
+
+static void boot_draw_throttled(int step, float prog, const char *detail, int force)
+{
+    double now = now_sec();
+    g_now = now;
+    if (!force && now - g_boot_draw_at < 0.05) return;
+    g_boot_draw_at = now;
+    power_keep_alive();
+    g_boot_step = step;
+    g_boot_prog = prog;
+    g_boot_disp_prog = prog;
+    copy_str(g_boot_detail, sizeof(g_boot_detail), detail ? detail : "");
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    draw_boot();
+    vita2d_end_drawing();
+    vita2d_swap_buffers();
+}
+
+static int boot_scan_cb(int done, int total, const char *name, void *arg)
+{
+    char det[96];
+    float prog;
+    SceCtrlData pad;
+    (void)arg;
+    if (!g_boot_scan_active) return 0;
+    if (sceCtrlPeekBufferPositive(0, &pad, 1) >= 0 && (pad.buttons & SCE_CTRL_CIRCLE))
+        g_boot_scan_skip = 1;
+    prog = (total > 0) ? (0.03f + 0.08f * ((float)done / (float)total)) : 0.06f;
+    if (name && name[0])
+        snprintf(det, sizeof(det), "Vita %d/%d · %.32s", done + 1 <= total ? done + 1 : total, total, name);
+    else
+        snprintf(det, sizeof(det), "Vita %d/%d scanned", done, total);
+    boot_draw_throttled(8, prog, det, done == 0 || done == total);
+    return g_boot_scan_skip;
+}
+
 static void scan_installed(void)
 {
     int i, k;
-    g_inst_n = bs_scan_games(BS_GAME_ROOT, g_inst, BS_SCAN_MAX);
+    g_inst_n = bs_scan_games_ex(BS_GAME_ROOT, g_inst, BS_SCAN_MAX,
+                                BS_VERCACHE_PATH,
+                                g_boot_scan_active ? boot_scan_cb : NULL, NULL);
     if (g_inst_n < 0) g_inst_n = 0;
+    if (g_boot_scan_active)
+        boot_draw_throttled(8, 0.12f, "Scanning PSP apps...", 1);
     psp_scan_installed();
     for (i = 0; i < g_inst_n; i++) {
         const BsPin *pin;
@@ -2077,6 +2124,8 @@ static void scan_installed(void)
             }
         }
     }
+    if (g_boot_scan_active)
+        boot_draw_throttled(8, 0.13f, "Checking updates...", 1);
     rebuild_slug_map();
     bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
                         g_pins, g_pin_n, g_upd);
@@ -5219,7 +5268,7 @@ static int boot_worker(SceSize args, void *argp)
         goto out;
     }
     g_boot_step = 0;
-    g_boot_prog = 0.08f;
+    g_boot_prog = 0.15f;
     if (bs_net_init_cancel(BS_CA_PATH, &g_boot_cancel) < 0)
         bs_log_write("BOOT", "net init failed/cancelled");
     if (g_boot_cancel) {
@@ -5235,7 +5284,7 @@ static int boot_worker(SceSize args, void *argp)
         g_boot_state = 3;
         goto out;
     }
-    g_boot_prog = 0.16f;
+    g_boot_prog = 0.20f;
     for (c = 0; c < 6 && !g_boot_cancel; c++) {
         char url[512];
         unsigned char *buf = NULL;
@@ -5256,7 +5305,7 @@ static int boot_worker(SceSize args, void *argp)
             }
         }
         free(buf);
-        g_boot_prog = 0.16f + 0.78f * ((float)(c + 1) / 6.0f);
+        g_boot_prog = 0.20f + 0.74f * ((float)(c + 1) / 6.0f);
     }
     g_boot_step = 7;
     if (!g_boot_cancel && g_boot_rows) {
@@ -5293,8 +5342,9 @@ static void boot_start(void)
     g_boot_rows = (BsRow *)calloc(7 * BS_MAX_ROWS, sizeof(BsRow));
     for (i = 0; i < 7; i++) g_boot_got[i] = 0;
     g_boot_step = 0;
-    g_boot_prog = 0.05f;
-    g_boot_disp_prog = 0.0f;
+    g_boot_prog = 0.15f;
+    g_boot_disp_prog = 0.15f;
+    g_boot_detail[0] = 0;
     g_boot_cancel = 0;
     g_boot_offline = 0;
     if (!g_boot_rows) {
@@ -5463,8 +5513,11 @@ static void draw_boot(void)
     ui_text(x + 28.0f, y + 188.0f, 10.5f, C_FAINT, sb);
 
     ui_rect(x + 28.0f, y + 222.0f, w - 56.0f, 1.0f, C_LINE);
-    ui_key_hint(x + 28.0f, y + 240.0f, "O", "Skip to Home", C_HOT);
-    ui_text_right(x + w - 28.0f, y + 258.0f, 9.5f, C_FAINT, "Checking latest releases");
+    ui_key_hint(x + 28.0f, y + 240.0f, "O",
+                (st == 8 && g_boot_scan_active) ? "Skip deep scan" : "Skip to Home",
+                C_HOT);
+    ui_text_right(x + w - 28.0f, y + 258.0f, 9.5f, C_FAINT,
+                  g_boot_detail[0] ? g_boot_detail : "Checking latest releases");
 }
 
 static void open_updates(void)
@@ -10116,15 +10169,10 @@ int main(void)
     }
     g_html[0] = 0;
 
-    g_now = now_sec();
-    g_boot_step = 8;
-    g_boot_prog = 0.02f;
-    g_boot_disp_prog = 0.02f;
-    vita2d_start_drawing();
-    vita2d_clear_screen();
-    draw_boot();
-    vita2d_end_drawing();
-    vita2d_swap_buffers();
+    g_boot_scan_active = 1;
+    g_boot_scan_skip = 0;
+    g_boot_draw_at = 0.0;
+    boot_draw_throttled(8, 0.02f, "Loading catalog...", 1);
 
     bs_cache_prune(BS_CACHE_DIR, BS_CACHE_MAX_AGE);
 
@@ -10187,9 +10235,12 @@ int main(void)
         }
     }
     scan_installed();
+    boot_draw_throttled(8, 0.14f, "Scanning ux0:pkgs...", 1);
     refresh_packages();
-    bs_log_write("BOOT", "start ver=%s vita=%d psp=%d pkgs=%d",
-                 BS_VERSION, g_inst_n, g_psp_scan_n, g_pkg_n);
+    g_boot_scan_active = 0;
+    g_boot_detail[0] = 0;
+    bs_log_write("BOOT", "start ver=%s vita=%d psp=%d pkgs=%d skip=%d",
+                 BS_VERSION, g_inst_n, g_psp_scan_n, g_pkg_n, g_boot_scan_skip);
 
     g_home_sel_value = 0;
     g_now = now_sec();

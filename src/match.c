@@ -356,13 +356,29 @@ static int classify_version(const BsInstalledApp *app, const BsRow *row)
     return BS_CLS_UPTODATE;
 }
 
+typedef char BsNormName[192];
+
+static BsNormName *alloc_norm_names(const BsRow *index, int n_index)
+{
+    BsNormName *arr;
+    int j;
+    if (!index || n_index <= 0) return NULL;
+    arr = (BsNormName *)malloc((size_t)n_index * sizeof(BsNormName));
+    if (!arr) return NULL;
+    for (j = 0; j < n_index; j++)
+        bs_name_norm(index[j].name, arr[j], sizeof(arr[j]));
+    return arr;
+}
+
 void bs_updates_classify(const BsInstalledApp *inst, int n_inst,
                          const BsRow *index, int n_index,
                          const BsPin *pins, int n_pins,
                          BsUpdResult *out)
 {
     int i, j;
+    BsNormName *norm;
     if (!inst || !out) return;
+    norm = alloc_norm_names(index, n_index);
     for (i = 0; i < n_inst; i++) {
         BsUpdResult *r = &out[i];
         const BsPin *pin;
@@ -384,8 +400,10 @@ void bs_updates_classify(const BsInstalledApp *inst, int n_inst,
             bs_name_norm(inst[i].title, want, sizeof(want));
             if (want[0]) {
                 for (j = 0; j < n_index; j++) {
-                    char have[192];
-                    bs_name_norm(index[j].name, have, sizeof(have));
+                    const char *have;
+                    char tmp[192];
+                    if (norm) have = norm[j];
+                    else { bs_name_norm(index[j].name, tmp, sizeof(tmp)); have = tmp; }
                     if (strcmp(want, have) == 0) {
                         if (matches == 0) first = j;
                         if (r->cand_count < BS_MAX_CAND)
@@ -411,6 +429,7 @@ void bs_updates_classify(const BsInstalledApp *inst, int n_inst,
             }
         }
     }
+    free(norm);
 }
 
 int bs_slug_map_build(const BsInstalledApp *inst, int n_inst,
@@ -419,7 +438,9 @@ int bs_slug_map_build(const BsInstalledApp *inst, int n_inst,
                       BsSlugInst *out, int max)
 {
     int n = 0, i, j;
+    BsNormName *norm;
     if (!inst || !out || max <= 0) return 0;
+    norm = alloc_norm_names(index, n_index);
     for (i = 0; i < n_inst && n < max; i++) {
         const char *slug = bs_tier1_slug(pins, n_pins, inst[i].title_id);
         if (slug) {
@@ -444,8 +465,10 @@ int bs_slug_map_build(const BsInstalledApp *inst, int n_inst,
             bs_name_norm(inst[i].title, want, sizeof(want));
             if (!want[0]) continue;
             for (j = 0; j < n_index; j++) {
-                char have[192];
-                bs_name_norm(index[j].name, have, sizeof(have));
+                const char *have;
+                char tmp[192];
+                if (norm) have = norm[j];
+                else { bs_name_norm(index[j].name, tmp, sizeof(tmp)); have = tmp; }
                 if (strcmp(want, have) == 0) { matches++; first = j; }
             }
             if (matches == 1 && n < max) {
@@ -465,6 +488,7 @@ int bs_slug_map_build(const BsInstalledApp *inst, int n_inst,
             }
         }
     }
+    free(norm);
     return n;
 }
 

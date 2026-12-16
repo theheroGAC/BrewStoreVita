@@ -1,7 +1,7 @@
 #ifndef BS_VERSION_H
 #define BS_VERSION_H
 
-#define BS_VERSION "1.07"
+#define BS_VERSION "1.08"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_VITA_PORT "PS Vita"
@@ -35,6 +35,7 @@
 #define BS_CACHE_DIR BS_DATA_DIR "/cache"
 #define BS_ICONS_DIR BS_DATA_DIR "/icons"
 #define BS_SEARCHES_PATH BS_DATA_DIR "/searches.txt"
+#define BS_VERCACHE_PATH BS_DATA_DIR "/vercache.txt"
 #define BS_PSP_GAME_DIR "ux0:pspemu/PSP/GAME"
 
 #endif

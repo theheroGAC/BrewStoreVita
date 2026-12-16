@@ -3,7 +3,7 @@
 A homebrew store front-end for the PlayStation Vita that browses the
 [Brewology](https://store.brewology.com/vita) catalog directly on the console.
 
-Version 1.07 — built for PS Vita (`BREWSVITA`)
+Version 1.08 — built for PS Vita (`BREWSVITA`)
 
 ## Features
 
