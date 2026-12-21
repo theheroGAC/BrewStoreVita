@@ -3,10 +3,11 @@
 A homebrew store front-end for the PlayStation Vita that browses the
 [Brewology](https://store.brewology.com/vita) catalog directly on the console.
 
-Version 1.08 — built for PS Vita (`BREWSVITA`)
+Version 1.09 — built for PS Vita (`BREWSVITA`)
 
 ## Features
 
+- **Discover Showcase**: Dedicated `Discover` hub from Home featuring a 5-pick Hero Spotlight card (latest hit, top downloads, game pick, utility/emulator pick, PSP/plugin spotlight) paired with a scrollable `Ultime uscite` grid showing real app icons and install/update badges.
 - **Full Brewology Catalog**: Browse New, Apps, Games, Emulators, Plugins, and Dev categories with sorting, filtering (`READY VPK`, `NEEDS DATA`, `PLUGIN`, updates, installed status), favorites, screenshots viewer, and local/web search.
 - **Separate PSP Catalog**: The `PSP` tile opens a dedicated PSP screen (New, Games, Apps, Emulators, Plugins, Tools) with `%d NEW` / `%d UPD` badges matching PS Vita. PSP lists and pages stay apart from PS Vita ones, and PSP `.pbp` / `.zip` packages install to `ux0:pspemu/PSP/GAME`. The `Update` pill compares the version inside the installed `EBOOT.PBP` with the catalog.
 - **Full Touchscreen & Physical Controls**: Full front touchscreen support across every screen, header, footer, tab, list, and dialog (tap to open/select, drag to scroll, swipe left/right to turn pages/tabs) alongside full D-Pad, left stick, and button controls.

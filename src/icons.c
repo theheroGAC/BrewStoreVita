@@ -700,6 +700,14 @@ void ui_icon(int kind, float x, float y, float size, unsigned int color)
         stroke(PX(8), PY(4.5f), PX(19), PY(12), th, color);
         stroke(PX(19), PY(12), PX(8), PY(19.5f), th, color);
         break;
+    case ICON_DISCOVER:
+        ring(PX(12), PY(12), PT(8.6f), th, color, 24);
+        stroke(PX(16.5f), PY(7.5f), PX(10.2f), PY(10.2f), th, color);
+        stroke(PX(16.5f), PY(7.5f), PX(13.8f), PY(13.8f), th, color);
+        stroke(PX(7.5f), PY(16.5f), PX(10.2f), PY(10.2f), th, color);
+        stroke(PX(7.5f), PY(16.5f), PX(13.8f), PY(13.8f), th, color);
+        ui_dot(PX(12), PY(12), PT(1.2f), color);
+        break;
     default:
         break;
     }

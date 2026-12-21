@@ -51,7 +51,8 @@ enum {
     ICON_BACK,
     ICON_ARROW,
     ICON_CLOSE,
-    ICON_PLAY
+    ICON_PLAY,
+    ICON_DISCOVER
 };
 
 int ui_init(void);

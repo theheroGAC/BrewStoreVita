@@ -73,10 +73,11 @@ enum {
     SCR_SETTINGS,
     SCR_PSP,
     SCR_PSPB,
-    SCR_BOOT
+    SCR_BOOT,
+    SCR_DISCOVER
 };
 
-enum { HK_CAT = 0, HK_UPDATES, HK_SEARCH, HK_FAVS, HK_QUEUE, HK_PKGS, HK_HELP, HK_PSP };
+enum { HK_CAT = 0, HK_DISCOVER, HK_UPDATES, HK_SEARCH, HK_FAVS, HK_QUEUE, HK_PKGS, HK_HELP, HK_PSP };
 enum {
     CAT_NEW = 0, CAT_APPS, CAT_GAMES, CAT_EMU, CAT_PLUG, CAT_DEV, CAT_SEARCH,
     CAT_PSP_NEW = 7, CAT_PSP_GAMES, CAT_PSP_APPS, CAT_PSP_EMU, CAT_PSP_PLUG,
@@ -97,7 +98,7 @@ static const int CAT_ICONS[CAT_COUNT] = {
     ICON_NEW, ICON_GAME, ICON_GRID, ICON_EMU, ICON_PLUG, ICON_CODE
 };
 
-#define HOME_COUNT 13
+#define HOME_COUNT 14
 
 typedef struct {
     const char *label;
@@ -109,6 +110,7 @@ typedef struct {
 } HomeItem;
 
 static const HomeItem HOME[HOME_COUNT] = {
+    {"Discover", "Spotlight & latest", -1, ICON_DISCOVER, HK_DISCOVER, C_ACCENT},
     {"New", "Latest releases", CAT_NEW, ICON_NEW, HK_CAT, C_ACCENT},
     {"PSP", "Adrenaline homebrew", -1, ICON_PLAY, HK_PSP, C_ACCENT},
     {"Apps", "Utilities and tools", CAT_APPS, ICON_GRID, HK_CAT, C_ACCENT},
@@ -305,6 +307,25 @@ static int g_psp_upd_count;
 static BsSeenItem g_seen[BS_SEEN_MAX];
 static int g_seen_n;
 static int g_detail_return = SCR_LIST;
+
+#define BS_DISC_HERO_MAX 5
+#define BS_DISC_NEW_MAX 12
+static BsRow g_disc_hero[BS_DISC_HERO_MAX];
+static const char *g_disc_hero_tag[BS_DISC_HERO_MAX];
+static int g_disc_hero_n;
+static int g_disc_hero_sel;
+static BsRow g_disc_new[BS_DISC_NEW_MAX];
+static int g_disc_new_n;
+static int g_disc_focus;
+static int g_disc_sel;
+static int g_disc_row_top;
+static char g_disc_blurb[240];
+
+static void search_begin(void);
+static void discover_build(void);
+static void open_discover(void);
+static void draw_discover(void);
+static void handle_discover(void);
 
 static BsSettings g_settings;
 static int g_set_sel;
@@ -2752,7 +2773,7 @@ static void open_list(int cat, const char *title)
     int prev_screen = g_screen;
     char prev_crumb[200];
     copy_str(prev_crumb, sizeof(prev_crumb), g_crumb);
-    g_list_back = (prev_screen == SCR_PSP) ? SCR_PSP : SCR_HOME;
+    g_list_back = (prev_screen == SCR_PSP || prev_screen == SCR_DISCOVER) ? prev_screen : SCR_HOME;
     g_cat = cat;
     g_plat = cat >= CAT_PSP_NEW ? BS_PLAT_PSP : BS_PLAT_VITA;
     g_list_favs = 0;
@@ -2784,7 +2805,8 @@ static void open_search_plat(const char *q, int plat)
     g_scroll = 0;
     g_scroll_t = 0;
     g_plat = plat;
-    g_list_back = (plat == BS_PLAT_PSP) ? SCR_PSP : SCR_HOME;
+    g_list_back = (plat == BS_PLAT_PSP) ? SCR_PSP
+                                       : (prev_screen == SCR_DISCOVER ? SCR_DISCOVER : SCR_HOME);
     snprintf(g_crumb, sizeof(g_crumb),
              plat == BS_PLAT_PSP ? "PSP search: %s" : "Search: %s", q);
     snprintf(g_hint, sizeof(g_hint), "X Open   O Back   L R Page   SQR Favorites   SEL Sort");
@@ -2827,7 +2849,7 @@ static int open_detail(const char *slug, const char *cat, int plat)
     char prev_crumb[200];
     copy_str(prev_crumb, sizeof(prev_crumb), g_crumb);
     g_detail_plat = plat;
-    g_detail_return = (g_screen == SCR_UPDATES) ? SCR_UPDATES : SCR_LIST;
+    g_detail_return = (g_screen == SCR_UPDATES || g_screen == SCR_DISCOVER) ? g_screen : SCR_LIST;
     snprintf(g_slug, sizeof(g_slug), "%s", slug);
     snprintf(g_detail_cat, sizeof(g_detail_cat), "%s",
              plat == BS_PLAT_PSP ? "PSP" : (cat ? cat : ""));
@@ -5101,6 +5123,7 @@ static void auto_sync_poll(void)
         updates_build_lines();
         if (g_pin_pick) pin_picker_build();
         home_badges_refresh();
+        if (g_screen == SCR_DISCOVER) discover_build();
         snprintf(b, sizeof(b), "%d apps", g_index_n);
         toast("Catalog ready", b);
     } else if (!g_sync_net_fail && !g_sync_timeout && g_sync_cat_ok[0] && g_sync_n > 0) {
@@ -5119,6 +5142,7 @@ static void auto_sync_poll(void)
             updates_build_lines();
             if (g_pin_pick) pin_picker_build();
             home_badges_refresh();
+            if (g_screen == SCR_DISCOVER) discover_build();
             toast("Catalog updated", "Latest apps merged");
         }
     } else {
@@ -5220,6 +5244,7 @@ static void catalog_probe_poll(void)
                 updates_build_lines();
                 if (g_pin_pick) pin_picker_build();
                 home_badges_refresh();
+                if (g_screen == SCR_DISCOVER) discover_build();
                 if (g_screen == SCR_LIST && g_list_local && !g_list_favs)
                     local_build_page();
                 else
@@ -5597,7 +5622,12 @@ static void draw_home(void)
         float title_maxw = cw - 68.0f;
         badge[0] = 0;
 
-        if (i == 0 && g_home_new_count > 0) {
+        if (HOME[i].kind == HK_DISCOVER) {
+            if (g_home_new_count > 0) {
+                snprintf(sub, sizeof(sub), "%d new · Spotlight picks", g_home_new_count);
+                s = sub;
+            }
+        } else if (HOME[i].kind == HK_CAT && HOME[i].cat == CAT_NEW && g_home_new_count > 0) {
             snprintf(sub, sizeof(sub),
                      g_last_visit_ts > 0 ? "%d since last visit" : "%d recent releases",
                      g_home_new_count);
@@ -5657,8 +5687,8 @@ static void draw_home(void)
         if (badge[0]) {
             float bw = ui_pill_width(18.0f, badge);
             ui_pill(x + cw - bw - 12.0f, y + 12.0f, 18.0f, C_BG, badge_col, badge);
-            title_maxw -= bw + 12.0f;
-            if (title_maxw < 60.0f) title_maxw = 60.0f;
+            title_maxw = (cw - 12.0f - bw - 8.0f) - 60.0f;
+            if (title_maxw < 36.0f) title_maxw = 36.0f;
         }
         ui_text_clip_bold(x + 60, y + 30, title_maxw, 14.0f, C_INK, HOME[i].label);
         ui_text_clip(x + 60, y + 48, cw - 68, 10.0f, C_FAINT, s);
@@ -6076,6 +6106,774 @@ static void launch_detail_app(void)
     if (vpk_launch_title(li->title_id) != 0) {
         set_msg("Launch failed. The app may have been removed.");
         scan_installed();
+    }
+}
+
+static void discover_row_status(const BsRow *r, int *inst_out, int *upd_out,
+                                char *iv_out, size_t iv_cap)
+{
+    int inst = 0, upd = 0;
+    if (iv_out && iv_cap > 0) iv_out[0] = 0;
+    if (!r || !r->slug[0]) {
+        if (inst_out) *inst_out = 0;
+        if (upd_out) *upd_out = 0;
+        return;
+    }
+    if (r->plat == BS_PLAT_PSP) {
+        char pspv[24];
+        pspv[0] = 0;
+        inst = psp_installed_ver(r->slug, r->name, pspv, sizeof(pspv));
+        if (inst && iv_out && iv_cap > 0) copy_str(iv_out, iv_cap, pspv);
+        upd = inst && !bs_ver_is_zero(pspv) && !bs_ver_is_zero(r->version) &&
+              bs_ver_cmp_str(r->version, pspv) > 0;
+    } else {
+        const BsSlugInst *b = badge_for(r->slug);
+        if (b) {
+            inst = 1;
+            if (iv_out && iv_cap > 0) copy_str(iv_out, iv_cap, b->app_ver);
+            if (!bs_ver_is_zero(b->app_ver) && !bs_ver_is_zero(r->version) &&
+                bs_ver_cmp_str(r->version, b->app_ver) > 0)
+                upd = 1;
+        }
+    }
+    if (inst_out) *inst_out = inst;
+    if (upd_out) *upd_out = upd;
+}
+
+static void discover_collapse_ws(char *s)
+{
+    size_t i, w = 0;
+    int sp = 1;
+    if (!s) return;
+    for (i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!sp) {
+                s[w++] = ' ';
+                sp = 1;
+            }
+        } else {
+            s[w++] = (char)c;
+            sp = 0;
+        }
+    }
+    while (w > 0 && s[w - 1] == ' ') w--;
+    s[w] = 0;
+}
+
+static void discover_load_blurb(void)
+{
+    const BsRow *hero;
+    char url[640], ddisp[40], iv[24];
+    int inst = 0, upd = 0;
+    char *buf;
+
+    g_disc_blurb[0] = 0;
+    if (g_disc_hero_n <= 0 || g_disc_hero_sel < 0 || g_disc_hero_sel >= g_disc_hero_n)
+        return;
+    hero = &g_disc_hero[g_disc_hero_sel];
+
+    bs_url_detail_plat(url, sizeof(url), hero->plat, hero->slug);
+    buf = (char *)malloc(HTML_CAP);
+    if (buf) {
+        long long cn = bs_cache_read(BS_CACHE_DIR, url, buf, HTML_CAP - 1, 0, NULL);
+        if (cn > 0) {
+            BsDetail *det = (BsDetail *)calloc(1, sizeof(BsDetail));
+            buf[cn] = 0;
+            if (det) {
+                if (bs_parse_detail(buf, det) == 0 && det->desc[0]) {
+                    copy_str(g_disc_blurb, sizeof(g_disc_blurb), det->desc);
+                    discover_collapse_ws(g_disc_blurb);
+                }
+                free(det);
+            }
+        }
+        free(buf);
+    }
+    if (g_disc_blurb[0]) return;
+
+    discover_row_status(hero, &inst, &upd, iv, sizeof(iv));
+    bs_date_display(hero->date, ddisp, sizeof(ddisp));
+    if (upd && iv[0]) {
+        snprintf(g_disc_blurb, sizeof(g_disc_blurb),
+                 "Update ready: v%s -> v%s · %s on Brewology Store.",
+                 iv, hero->version[0] ? hero->version : "?",
+                 hero->downloads[0] ? hero->downloads : "Latest build");
+    } else if (inst && iv[0]) {
+        snprintf(g_disc_blurb, sizeof(g_disc_blurb),
+                 "Installed on your console (v%s) · %s · %s.",
+                 iv, hero->category[0] ? hero->category : "Homebrew",
+                 hero->downloads[0] ? hero->downloads : "Brewology");
+    } else if (inst) {
+        snprintf(g_disc_blurb, sizeof(g_disc_blurb),
+                 "Installed on your console · %s · %s.",
+                 hero->category[0] ? hero->category : "Homebrew",
+                 hero->downloads[0] ? hero->downloads : "Brewology");
+    } else {
+        snprintf(g_disc_blurb, sizeof(g_disc_blurb),
+                 "%s showcase · %s%s%s · Open to inspect details, screenshots and files.",
+                 hero->category[0] ? hero->category : "Homebrew",
+                 hero->downloads[0] ? hero->downloads : "Brewology Store",
+                 ddisp[0] ? " · " : "", ddisp);
+    }
+}
+
+static void discover_set_hero(int idx)
+{
+    if (g_disc_hero_n <= 0) {
+        g_disc_hero_sel = 0;
+        g_disc_blurb[0] = 0;
+        return;
+    }
+    if (idx < 0) idx = g_disc_hero_n - 1;
+    if (idx >= g_disc_hero_n) idx = 0;
+    g_disc_hero_sel = idx;
+    discover_load_blurb();
+}
+
+static int discover_slug_used(const BsRow *arr, int n, const char *slug)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (strcmp(arr[i].slug, slug) == 0) return 1;
+    return 0;
+}
+
+static void discover_copy_row(BsRow *dst, const BsRow *src)
+{
+    char tmp[256];
+    *dst = *src;
+    abs_url(dst->icon, tmp, sizeof(tmp));
+    copy_str(dst->icon, sizeof(dst->icon), tmp);
+}
+
+static int discover_pick_top(unsigned int cat_mask, const BsRow *excl, int excl_n)
+{
+    int i, best = -1;
+    long long best_dl = -1;
+    for (i = 0; i < g_index_n; i++) {
+        const BsRow *r = &g_index[i];
+        long long dl;
+        if (!r->slug[0] || !r->name[0]) continue;
+        if (cat_mask && !(r->cats & cat_mask)) continue;
+        if (discover_slug_used(excl, excl_n, r->slug)) continue;
+        dl = downloads_value(r->downloads);
+        if (best < 0 || dl > best_dl ||
+            (dl == best_dl && cmp_date_desc(r, &g_index[best]) < 0)) {
+            best = i;
+            best_dl = dl;
+        }
+    }
+    return best;
+}
+
+static void discover_build(void)
+{
+    int best_idx[BS_DISC_NEW_MAX];
+    int i, k, got_new = 0;
+
+    for (i = 0; i < g_index_n; i++) {
+        const BsRow *r = &g_index[i];
+        int pos = got_new;
+        if (!r->slug[0] || !r->name[0]) continue;
+        while (pos > 0 && cmp_date_desc(r, &g_index[best_idx[pos - 1]]) < 0)
+            pos--;
+        if (pos >= BS_DISC_NEW_MAX) continue;
+        if (got_new < BS_DISC_NEW_MAX) got_new++;
+        for (k = got_new - 1; k > pos; k--)
+            best_idx[k] = best_idx[k - 1];
+        best_idx[pos] = i;
+    }
+
+    g_disc_new_n = got_new;
+    for (i = 0; i < got_new; i++)
+        discover_copy_row(&g_disc_new[i], &g_index[best_idx[i]]);
+
+    g_disc_hero_n = 0;
+    if (g_disc_new_n > 0) {
+        int pick = 0;
+        long long pick_dl = -1;
+        int limit = g_disc_new_n < 6 ? g_disc_new_n : 6;
+        for (i = 0; i < limit; i++) {
+            long long dl = downloads_value(g_disc_new[i].downloads);
+            if (g_disc_new[i].icon[0] && dl > pick_dl) {
+                pick = i;
+                pick_dl = dl;
+            }
+        }
+        g_disc_hero[g_disc_hero_n] = g_disc_new[pick];
+        g_disc_hero_tag[g_disc_hero_n] = "NEW SPOTLIGHT";
+        g_disc_hero_n++;
+    }
+    {
+        int idx = discover_pick_top(0, g_disc_hero, g_disc_hero_n);
+        if (idx >= 0 && g_disc_hero_n < BS_DISC_HERO_MAX) {
+            discover_copy_row(&g_disc_hero[g_disc_hero_n], &g_index[idx]);
+            g_disc_hero_tag[g_disc_hero_n] = "MOST POPULAR";
+            g_disc_hero_n++;
+        }
+    }
+    {
+        int idx = discover_pick_top(1u << CAT_GAMES, g_disc_hero, g_disc_hero_n);
+        if (idx >= 0 && g_disc_hero_n < BS_DISC_HERO_MAX) {
+            discover_copy_row(&g_disc_hero[g_disc_hero_n], &g_index[idx]);
+            g_disc_hero_tag[g_disc_hero_n] = "GAME PICK";
+            g_disc_hero_n++;
+        }
+    }
+    {
+        int idx = discover_pick_top((1u << CAT_APPS) | (1u << CAT_EMU),
+                                    g_disc_hero, g_disc_hero_n);
+        if (idx >= 0 && g_disc_hero_n < BS_DISC_HERO_MAX) {
+            discover_copy_row(&g_disc_hero[g_disc_hero_n], &g_index[idx]);
+            g_disc_hero_tag[g_disc_hero_n] = "ESSENTIAL PICK";
+            g_disc_hero_n++;
+        }
+    }
+    if (g_psp_new_n > 0 &&
+        !discover_slug_used(g_disc_hero, g_disc_hero_n, g_psp_new_rows[0].slug) &&
+        g_disc_hero_n < BS_DISC_HERO_MAX) {
+        discover_copy_row(&g_disc_hero[g_disc_hero_n], &g_psp_new_rows[0]);
+        g_disc_hero[g_disc_hero_n].plat = BS_PLAT_PSP;
+        g_disc_hero_tag[g_disc_hero_n] = "PSP SPOTLIGHT";
+        g_disc_hero_n++;
+    } else {
+        int idx = discover_pick_top((1u << CAT_PLUG) | (1u << CAT_DEV),
+                                    g_disc_hero, g_disc_hero_n);
+        if (idx >= 0 && g_disc_hero_n < BS_DISC_HERO_MAX) {
+            discover_copy_row(&g_disc_hero[g_disc_hero_n], &g_index[idx]);
+            g_disc_hero_tag[g_disc_hero_n] = "PLUGIN & DEV";
+            g_disc_hero_n++;
+        }
+    }
+
+    if (g_disc_hero_sel >= g_disc_hero_n) g_disc_hero_sel = 0;
+    if (g_disc_sel >= g_disc_new_n) g_disc_sel = g_disc_new_n ? g_disc_new_n - 1 : 0;
+    if (g_disc_new_n == 0 && g_disc_hero_n > 0) g_disc_focus = 0;
+    else if (g_disc_hero_n == 0 && g_disc_new_n > 0) g_disc_focus = 1;
+    {
+        int total_rows = (g_disc_new_n + 2) / 3;
+        int max_top = total_rows > 2 ? total_rows - 2 : 0;
+        if (g_disc_row_top > max_top) g_disc_row_top = max_top;
+        if (g_disc_row_top < 0) g_disc_row_top = 0;
+    }
+    discover_load_blurb();
+}
+
+static void discover_refresh_live(void)
+{
+    char url[512];
+    BsRow *rows;
+    int got;
+
+    if (!bs_net_connected()) {
+        discover_build();
+        toast("Offline mode", g_index_n > 0 ? "Using local catalog" : "Turn on Wi-Fi");
+        return;
+    }
+    bs_url_category(url, sizeof(url), "new", 1);
+    if (fetch_page_ui(url, -1L, "Refreshing Discover") != 0) return;
+    rows = (BsRow *)calloc(BS_MAX_ROWS, sizeof(BsRow));
+    if (!rows) return;
+    got = bs_parse_list(g_html, rows, BS_MAX_ROWS);
+    if (got > 0) {
+        int merged = merge_live_rows(rows, got, CAT_NEW);
+        g_session_cat_fresh[CAT_NEW] = 1;
+        g_boot_probe_ok = 1;
+        if (merged > 0 || !stamp_is_today(g_index_stamp)) {
+            g_index_stamp = (long)time(NULL);
+            if (g_index_n > 0)
+                bs_index_save(BS_INDEX_PATH, g_index, g_index_n,
+                              g_index_stamp, g_index_complete);
+            rebuild_slug_map();
+            bs_updates_classify(g_inst, g_inst_n, g_index, g_index_n,
+                                g_pins, g_pin_n, g_upd);
+            updates_build_lines();
+            home_badges_refresh();
+        }
+    }
+    free(rows);
+    discover_build();
+    toast("Discover updated", "Latest Brewology releases");
+}
+
+static void open_discover(void)
+{
+    g_disc_focus = 0;
+    g_disc_sel = 0;
+    g_disc_row_top = 0;
+    g_disc_hero_sel = 0;
+    snprintf(g_crumb, sizeof(g_crumb), "Discover");
+    snprintf(g_hint, sizeof(g_hint), "X Open   L R Spotlight   TRI All New   SQR Refresh   O Back");
+    discover_build();
+    g_screen = SCR_DISCOVER;
+}
+
+static const TouchHint FOOT_DISCOVER[6] = {
+    {"X", "Open", C_ACCENT, 14.0f, SCE_CTRL_CROSS},
+    {"L/R", "Spotlight", C_CYAN, 14.0f, SCE_CTRL_RTRIGGER},
+    {"TRI", "All New", C_GOLD, 14.0f, SCE_CTRL_TRIANGLE},
+    {"SQR", "Refresh", C_VIOLET, 14.0f, SCE_CTRL_SQUARE},
+    {"STA", "Search", C_GOOD, 14.0f, SCE_CTRL_START},
+    {"O", "Back", C_HOT, 0.0f, SCE_CTRL_CIRCLE}
+};
+
+static int discover_cat_icon(const BsRow *r)
+{
+    if (!r) return ICON_GRID;
+    if (r->plat == BS_PLAT_PSP) return ICON_PLAY;
+    if (r->cat >= 0 && r->cat < CAT_COUNT) return CAT_ICONS[r->cat];
+    return ICON_GRID;
+}
+
+static void discover_clean_dl(const char *in, char *out, size_t cap)
+{
+    size_t i, n;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in || !in[0]) return;
+    copy_str(out, cap, in);
+    n = strlen(out);
+    for (i = 0; i < n; i++) {
+        if (strncasecmp(out + i, " download", 9) == 0) {
+            out[i] = 0;
+            break;
+        }
+    }
+    n = strlen(out);
+    while (n > 0 && out[n - 1] == ' ') out[--n] = 0;
+}
+
+static void discover_draw_kv(float lx, float rx, float y, const char *key,
+                             float ksz, const char *val, float vsz,
+                             unsigned int vcol)
+{
+    int kw;
+    float maxw;
+    char vbuf[64];
+    ui_text(lx, y, ksz, C_FAINT, key);
+    kw = ui_text_width(ksz, key);
+    maxw = rx - (lx + (float)kw + 10.0f);
+    if (maxw < 24.0f) maxw = 24.0f;
+    ui_clip_copy(vbuf, sizeof(vbuf), val ? val : "", vsz, maxw);
+    ui_text_right(rx, y, vsz, vcol, vbuf);
+}
+
+static void draw_discover(void)
+{
+    int i;
+    draw_bg();
+    draw_header();
+
+    ui_text_bold(26, 84, 19.0f, C_INK, "Discover");
+    ui_text(26, 101, 10.0f, C_MUTED, "Featured spotlight & latest Brewology releases");
+
+    if (g_disc_hero_n > 1) {
+        char pbuf[24];
+        ui_round_border(766.0f, 74.0f, 172.0f, 24.0f, 12.0f, 1.0f, C_LINE, C_PANEL2);
+        ui_text_center_bold(782.0f, 90.0f, 11.0f, C_CYAN, "<");
+        snprintf(pbuf, sizeof(pbuf), "Pick %d / %d", g_disc_hero_sel + 1, g_disc_hero_n);
+        ui_text_center(852.0f, 90.0f, 10.5f, C_INK, pbuf);
+        ui_text_center_bold(922.0f, 90.0f, 11.0f, C_CYAN, ">");
+    }
+
+    if (g_disc_hero_n == 0 && g_disc_new_n == 0) {
+        float pw = ui_pill_width(28.0f, "SQR Refresh");
+        ui_shadow(22.0f, 124.0f, 916.0f, 220.0f, 14.0f, 0x44000000);
+        ui_round_border(22.0f, 124.0f, 916.0f, 220.0f, 14.0f, 1.2f, C_LINE, C_CARD);
+        ui_icon(ICON_DISCOVER, UI_W / 2.0f - 24.0f, 166.0f, 48.0f, C_ACCENT);
+        ui_text_center_bold(UI_W / 2.0f, 238.0f, 16.0f, C_INK, "Catalog not loaded yet");
+        ui_text_center(UI_W / 2.0f, 260.0f, 11.0f, C_MUTED,
+                       "Connect to Wi-Fi and press SQR to refresh Discover.");
+        ui_pill(UI_W / 2.0f - pw * 0.5f, 282.0f, 28.0f, C_BG, C_ACCENT, "SQR Refresh");
+        footer_draw_items(FOOT_DISCOVER, 6);
+        return;
+    }
+
+    if (g_disc_hero_n > 0) {
+        const BsRow *hero = &g_disc_hero[g_disc_hero_sel];
+        const char *tag = g_disc_hero_tag[g_disc_hero_sel] ? g_disc_hero_tag[g_disc_hero_sel] : "FEATURED";
+        int focus_hero = (g_disc_focus == 0);
+        int inst = 0, upd = 0;
+        char iv[24], ver[40], ddisp[40], meta[220];
+        float px = 166.0f, py = 122.0f;
+
+        discover_row_status(hero, &inst, &upd, iv, sizeof(iv));
+        bs_version_text(hero->version, ver, sizeof(ver));
+        bs_date_display(hero->date, ddisp, sizeof(ddisp));
+
+        ui_shadow(22.0f, 110.0f, 916.0f, 158.0f, 14.0f, 0x48000000);
+        ui_round_border(22.0f, 110.0f, 916.0f, 158.0f, 14.0f,
+                        focus_hero ? 1.8f : 1.0f,
+                        focus_hero ? C_ACCENT : C_LINE,
+                        focus_hero ? C_CARD_HI : C_CARD);
+        ui_round_rect(25.0f, 126.0f, 4.0f, 126.0f, 2.0f,
+                      focus_hero ? C_ACCENT : C_GOLD);
+
+        ui_round_border(38.0f, 126.0f, 110.0f, 110.0f, 16.0f, 1.0f, C_LINE, C_PANEL2);
+        if (hero->icon[0]) {
+            vita2d_texture *ht = icon_get(hero->icon);
+            if (ht) ui_texture(ht, 42.0f, 130.0f, 102.0f, 102.0f, C_WHITE);
+            else ui_icon(discover_cat_icon(hero), 69.0f, 157.0f, 48.0f, C_ACCENT);
+        } else {
+            ui_icon(discover_cat_icon(hero), 69.0f, 157.0f, 48.0f, C_ACCENT);
+        }
+
+        {
+            float w = ui_pill_width(20.0f, tag);
+            ui_pill(px, py, 20.0f, C_BG,
+                    hero->plat == BS_PLAT_PSP ? C_CYAN : C_ACCENT, tag);
+            px += w + 6.0f;
+        }
+        if (hero->category[0]) {
+            char catb[40];
+            float w;
+            copy_str(catb, sizeof(catb), hero->category);
+            w = ui_pill_width(20.0f, catb);
+            if (px + w <= 704.0f) {
+                ui_pill(px, py, 20.0f, C_INK, C_PANEL2, catb);
+                px += w + 6.0f;
+            }
+        }
+        {
+            int tk = row_type_kind(hero);
+            const char *tl = "READY VPK";
+            unsigned int tc = C_GOOD;
+            float w;
+            if (tk == REQ_PKG_DATA) { tl = "NEEDS DATA"; tc = C_GOLD; }
+            else if (tk == REQ_PKG_PLUGIN) { tl = "PLUGIN"; tc = C_VIOLET; }
+            else if (tk == REQ_PKG_PSP) { tl = "PSP MODE"; tc = C_CYAN; }
+            w = ui_pill_width(20.0f, tl);
+            if (px + w <= 704.0f) {
+                ui_pill(px, py, 20.0f, C_BG, tc, tl);
+                px += w + 6.0f;
+            }
+        }
+        if (upd) {
+            float w = ui_pill_width(20.0f, "UPDATE");
+            if (px + w <= 704.0f) ui_pill(px, py, 20.0f, C_BG, C_HOT, "UPDATE");
+        } else if (inst) {
+            float w = ui_pill_width(20.0f, "INSTALLED");
+            if (px + w <= 704.0f) ui_pill(px, py, 20.0f, C_BG, C_GOOD, "INSTALLED");
+        }
+
+        ui_text_clip_bold(166.0f, 166.0f, 536.0f, 20.0f, C_INK,
+                          hero->name[0] ? hero->name : hero->slug);
+        if (inst && iv[0]) {
+            snprintf(meta, sizeof(meta), "%s%s%s%s%s · installed v%s",
+                     hero->author[0] ? hero->author : "Brewology",
+                     ver[0] ? " · " : "", ver,
+                     ddisp[0] ? " · " : "", ddisp, iv);
+        } else {
+            snprintf(meta, sizeof(meta), "%s%s%s%s%s",
+                     hero->author[0] ? hero->author : "Brewology",
+                     ver[0] ? " · " : "", ver,
+                     ddisp[0] ? " · " : "", ddisp);
+        }
+        ui_text_clip(166.0f, 186.0f, 536.0f, 10.5f, C_MUTED, meta);
+
+        {
+            int offs[2], lens[2], lines;
+            lines = ui_wrap(g_disc_blurb, 10.5f, 532.0f, offs, lens, 2);
+            for (i = 0; i < lines; i++) {
+                char lbuf[256];
+                int n = lens[i];
+                if (n > (int)sizeof(lbuf) - 1) n = (int)sizeof(lbuf) - 1;
+                memcpy(lbuf, g_disc_blurb + offs[i], (size_t)n);
+                lbuf[n] = 0;
+                ui_text_top(166.0f, 197.0f + i * 16.0f, 10.5f, C_INK, lbuf);
+            }
+        }
+
+        if (g_disc_hero_n > 1) {
+            float dx = 166.0f;
+            float hw;
+            for (i = 0; i < g_disc_hero_n; i++) {
+                int active = (i == g_disc_hero_sel);
+                float dw = active ? 20.0f : 7.0f;
+                ui_round_rect(dx, 245.0f, dw, 6.0f, 3.0f,
+                              active ? C_ACCENT : C_LINE);
+                dx += dw + 6.0f;
+            }
+            hw = 702.0f - (dx + 8.0f);
+            if (hw > 20.0f)
+                ui_text_clip(dx + 8.0f, 252.0f, hw, 9.5f, C_FAINT,
+                             "L / R to switch spotlight");
+        }
+
+        ui_round_border(724.0f, 122.0f, 196.0f, 82.0f, 11.0f, 1.0f, C_LINE, C_PANEL2);
+        discover_draw_kv(736.0f, 908.0f, 143.0f, "VERSION", 9.5f,
+                         ver[0] ? ver : "Latest", 10.5f, C_ACCENT);
+        {
+            char dshort[40];
+            discover_clean_dl(hero->downloads, dshort, sizeof(dshort));
+            discover_draw_kv(736.0f, 908.0f, 167.0f, "DOWNLOADS", 9.5f,
+                             dshort[0] ? dshort : "Brewology", 10.0f, C_INK);
+        }
+        discover_draw_kv(736.0f, 908.0f, 191.0f, "STATUS", 9.5f,
+                         upd ? "Update ready" : (inst ? "Installed" : "Available"),
+                         10.0f, upd ? C_HOT : (inst ? C_GOOD : C_MUTED));
+
+        {
+            float ctw = (float)ui_text_width_bold(12.0f, "Open spotlight");
+            float bx = 724.0f + (196.0f - (24.0f + ctw)) * 0.5f;
+            ui_round_border(724.0f, 214.0f, 196.0f, 38.0f, 10.0f, 1.2f,
+                            C_ACCENT, focus_hero ? C_ACCENT : C_PANEL2);
+            ui_button_glyph(UI_BTN_CROSS, bx, 224.0f, 16.0f,
+                            focus_hero ? C_BG : C_ACCENT);
+            ui_text_bold(bx + 24.0f, 238.0f, 12.0f,
+                         focus_hero ? C_BG : C_INK, "Open spotlight");
+        }
+    }
+
+    ui_text_bold(26, 294, 15.0f, C_INK, "Ultime uscite");
+    {
+        char cnt[32];
+        float ulw = (float)ui_text_width_bold(15.0f, "Ultime uscite");
+        snprintf(cnt, sizeof(cnt), "%d latest", g_disc_new_n);
+        ui_pill(26.0f + ulw + 12.0f, 278.0f, 19.0f, C_ACCENT, C_PANEL2, cnt);
+    }
+    ui_round_border(852.0f, 277.0f, 86.0f, 22.0f, 11.0f, 1.0f, C_LINE, C_PANEL2);
+    ui_text_center(895.0f, 292.0f, 10.0f, C_ACCENT, "All New >");
+
+    if (g_disc_new_n == 0) {
+        ui_round_border(22.0f, 304.0f, 916.0f, 194.0f, 11.0f, 1.0f, C_LINE, C_CARD);
+        ui_text_center_bold(UI_W / 2.0f, 392.0f, 13.5f, C_INK, "No recent Vita releases cached yet");
+        ui_text_center(UI_W / 2.0f, 414.0f, 10.5f, C_MUTED, "Press SQR to fetch the latest releases from Brewology.");
+    } else {
+        int r, c;
+        float cw = 296.0f, ch = 92.0f, gx = 14.0f, gy = 10.0f;
+        int total_rows = (g_disc_new_n + 2) / 3;
+        for (r = 0; r < 2; r++) {
+            int row_idx = g_disc_row_top + r;
+            for (c = 0; c < 3; c++) {
+                int idx = row_idx * 3 + c;
+                float cx = 22.0f + c * (cw + gx);
+                float cy = 304.0f + r * (ch + gy);
+                const BsRow *it;
+                int sel, inst = 0, upd = 0;
+                char iv[24], ver[40], ddisp[40];
+                const char *badge = NULL;
+                unsigned int badge_col = C_ACCENT;
+                float title_w = 220.0f;
+                float dw, bot_w;
+
+                if (idx >= g_disc_new_n) continue;
+                it = &g_disc_new[idx];
+                sel = (g_disc_focus == 1 && idx == g_disc_sel);
+
+                ui_round_rect(cx, cy, cw, ch, 11.0f, sel ? C_CARD_HI : C_CARD);
+                if (sel) {
+                    ui_round_border(cx, cy, cw, ch, 11.0f, 1.5f, C_ACCENT, C_CARD_HI);
+                    ui_round_rect(cx + 2.0f, cy + 12.0f, 3.0f, ch - 24.0f, 1.5f, C_ACCENT);
+                } else {
+                    ui_round_border(cx, cy, cw, ch, 11.0f, 1.0f, C_LINE, C_CARD);
+                }
+
+                ui_round_rect(cx + 12.0f, cy + 12.0f, 42.0f, 42.0f, 10.0f, C_PANEL2);
+                if (it->icon[0]) {
+                    vita2d_texture *tx = icon_get(it->icon);
+                    if (tx) ui_texture(tx, cx + 13.0f, cy + 13.0f, 40.0f, 40.0f, C_WHITE);
+                    else ui_icon(discover_cat_icon(it), cx + 21.0f, cy + 21.0f, 24.0f, C_FAINT);
+                } else {
+                    ui_icon(discover_cat_icon(it), cx + 21.0f, cy + 21.0f, 24.0f, C_FAINT);
+                }
+
+                discover_row_status(it, &inst, &upd, iv, sizeof(iv));
+                if (upd) { badge = "UPD"; badge_col = C_HOT; }
+                else if (inst) { badge = "INST"; badge_col = C_GOOD; }
+                else if (row_is_new(it)) { badge = "NEW"; badge_col = C_ACCENT; }
+                if (badge) {
+                    float bw = ui_pill_width(16.0f, badge);
+                    ui_pill(cx + cw - bw - 10.0f, cy + 10.0f, 16.0f, C_BG, badge_col, badge);
+                    title_w = (cw - bw - 10.0f - 8.0f) - 64.0f;
+                    if (title_w < 64.0f) title_w = 64.0f;
+                }
+
+                ui_text_clip_bold(cx + 64.0f, cy + 27.0f, title_w, 13.0f, C_INK,
+                                  it->name[0] ? it->name : it->slug);
+                ui_text_clip(cx + 64.0f, cy + 45.0f, 220.0f, 10.0f, C_MUTED,
+                             it->author[0] ? it->author : "Brewology");
+
+                ui_rect(cx + 12.0f, cy + 61.0f, cw - 24.0f, 1.0f, C_LINE);
+                bs_version_text(it->version, ver, sizeof(ver));
+                bs_date_display(it->date, ddisp, sizeof(ddisp));
+                dw = ddisp[0] ? (float)ui_text_width(9.5f, ddisp) : 0.0f;
+                bot_w = cw - 24.0f - (dw > 0.0f ? dw + 10.0f : 0.0f);
+                if (bot_w < 60.0f) bot_w = 60.0f;
+                {
+                    char bot[64];
+                    snprintf(bot, sizeof(bot), "%s%s%s",
+                             ver[0] ? ver : "latest",
+                             it->category[0] ? " · " : "",
+                             it->category[0] ? it->category : "");
+                    ui_text_clip(cx + 12.0f, cy + 79.0f, bot_w, 10.0f,
+                                 upd ? C_HOT : (inst ? C_GOOD : C_ACCENT), bot);
+                }
+                if (ddisp[0])
+                    ui_text_right(cx + cw - 12.0f, cy + 79.0f, 9.5f, C_FAINT, ddisp);
+            }
+        }
+        if (total_rows > 2) {
+            float tx = 945.0f, ty = 306.0f, th = 190.0f;
+            float thumb_h = th * 2.0f / (float)total_rows;
+            float max_top = (float)(total_rows - 2);
+            float t = max_top > 0.0f ? (float)g_disc_row_top / max_top : 0.0f;
+            ui_round_rect(tx, ty, 3.0f, th, 1.5f, C_PANEL2);
+            ui_round_rect(tx, ty + (th - thumb_h) * t, 3.0f, thumb_h, 1.5f, C_ACCENT);
+        }
+    }
+
+    footer_draw_items(FOOT_DISCOVER, 6);
+}
+
+static void handle_discover(void)
+{
+    unsigned int vbtn = footer_hit_items(FOOT_DISCOVER, 6);
+    int total_rows = (g_disc_new_n + 2) / 3;
+    int max_top = total_rows > 2 ? total_rows - 2 : 0;
+    int steps;
+
+    if (g_touch_swipe != 0 && g_disc_hero_n > 1 && g_touch_y <= 272.0f) {
+        int dir = g_touch_swipe < 0 ? 1 : -1;
+        touch_consume();
+        discover_set_hero(g_disc_hero_sel + dir);
+        return;
+    }
+
+    steps = touch_drag_steps(48.0f, 22.0f, 304.0f, 916.0f, 194.0f);
+    if (steps != 0 && max_top > 0) {
+        g_disc_row_top += steps;
+        if (g_disc_row_top < 0) g_disc_row_top = 0;
+        if (g_disc_row_top > max_top) g_disc_row_top = max_top;
+        g_disc_focus = 1;
+        if (g_disc_sel / 3 < g_disc_row_top) g_disc_sel = g_disc_row_top * 3;
+        if (g_disc_sel / 3 > g_disc_row_top + 1) g_disc_sel = (g_disc_row_top + 1) * 3;
+        if (g_disc_sel >= g_disc_new_n) g_disc_sel = g_disc_new_n - 1;
+    }
+
+    if (g_touch_tap) {
+        if (g_disc_hero_n > 1 && touch_in(764.0f, 70.0f, 44.0f, 32.0f)) {
+            touch_consume();
+            discover_set_hero(g_disc_hero_sel - 1);
+            return;
+        }
+        if (g_disc_hero_n > 1 && touch_in(896.0f, 70.0f, 44.0f, 32.0f)) {
+            touch_consume();
+            discover_set_hero(g_disc_hero_sel + 1);
+            return;
+        }
+        if (touch_in(844.0f, 272.0f, 96.0f, 30.0f)) {
+            touch_consume();
+            open_list(CAT_NEW, "New");
+            return;
+        }
+        if (g_disc_hero_n > 1 && g_touch_y >= 238.0f && g_touch_y <= 262.0f &&
+            g_touch_x >= 162.0f && g_touch_x <= 320.0f) {
+            float dx = 166.0f;
+            int di;
+            for (di = 0; di < g_disc_hero_n; di++) {
+                float dw = (di == g_disc_hero_sel) ? 20.0f : 7.0f;
+                if (g_touch_x >= dx - 4.0f && g_touch_x <= dx + dw + 4.0f) {
+                    touch_consume();
+                    discover_set_hero(di);
+                    return;
+                }
+                dx += dw + 6.0f;
+            }
+        }
+        if (g_disc_hero_n > 0 && touch_in(22.0f, 110.0f, 916.0f, 158.0f)) {
+            const BsRow *hero = &g_disc_hero[g_disc_hero_sel];
+            touch_consume();
+            g_disc_focus = 0;
+            open_detail(hero->slug, hero->category, hero->plat);
+            return;
+        }
+        if (g_disc_new_n > 0 && g_touch_y >= 304.0f && g_touch_y <= 498.0f) {
+            int r, c;
+            float cw = 296.0f, ch = 92.0f, gx = 14.0f, gy = 10.0f;
+            for (r = 0; r < 2; r++) {
+                for (c = 0; c < 3; c++) {
+                    int idx = (g_disc_row_top + r) * 3 + c;
+                    float cx = 22.0f + c * (cw + gx);
+                    float cy = 304.0f + r * (ch + gy);
+                    if (idx < g_disc_new_n && touch_in(cx, cy, cw, ch)) {
+                        const BsRow *it = &g_disc_new[idx];
+                        touch_consume();
+                        g_disc_focus = 1;
+                        g_disc_sel = idx;
+                        open_detail(it->slug, it->category, it->plat);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if (pressed(SCE_CTRL_LTRIGGER) || vbtn == SCE_CTRL_LTRIGGER) {
+        discover_set_hero(g_disc_hero_sel - 1);
+    } else if (pressed(SCE_CTRL_RTRIGGER) || vbtn == SCE_CTRL_RTRIGGER) {
+        discover_set_hero(g_disc_hero_sel + 1);
+    }
+
+    if (g_disc_focus == 0) {
+        if (pressed(SCE_CTRL_LEFT) && g_disc_hero_n > 1) {
+            discover_set_hero(g_disc_hero_sel - 1);
+        } else if (pressed(SCE_CTRL_RIGHT) && g_disc_hero_n > 1) {
+            discover_set_hero(g_disc_hero_sel + 1);
+        } else if (pressed(SCE_CTRL_DOWN) && g_disc_new_n > 0) {
+            g_disc_focus = 1;
+            if (g_disc_sel >= g_disc_new_n) g_disc_sel = 0;
+        }
+    } else if (g_disc_new_n > 0) {
+        if (pressed(SCE_CTRL_LEFT) && g_disc_sel > 0) {
+            g_disc_sel--;
+        } else if (pressed(SCE_CTRL_RIGHT) && g_disc_sel + 1 < g_disc_new_n) {
+            g_disc_sel++;
+        } else if (pressed(SCE_CTRL_UP)) {
+            if (g_disc_sel < 3 && g_disc_hero_n > 0) {
+                g_disc_focus = 0;
+            } else if (g_disc_sel >= 3) {
+                g_disc_sel -= 3;
+            }
+        } else if (pressed(SCE_CTRL_DOWN)) {
+            if (g_disc_sel + 3 < g_disc_new_n) g_disc_sel += 3;
+            else if (g_disc_sel / 3 < total_rows - 1) g_disc_sel = g_disc_new_n - 1;
+        }
+        {
+            int sr = g_disc_sel / 3;
+            if (sr < g_disc_row_top) g_disc_row_top = sr;
+            if (sr > g_disc_row_top + 1) g_disc_row_top = sr - 1;
+        }
+    }
+
+    if (pressed(SCE_CTRL_TRIANGLE) || vbtn == SCE_CTRL_TRIANGLE) {
+        open_list(CAT_NEW, "New");
+        return;
+    }
+    if (pressed(SCE_CTRL_SQUARE) || vbtn == SCE_CTRL_SQUARE) {
+        discover_refresh_live();
+        return;
+    }
+    if (pressed(SCE_CTRL_START) || vbtn == SCE_CTRL_START) {
+        search_begin();
+        return;
+    }
+    if (pressed(SCE_CTRL_CROSS) || vbtn == SCE_CTRL_CROSS) {
+        if (g_disc_focus == 0 && g_disc_hero_n > 0) {
+            const BsRow *hero = &g_disc_hero[g_disc_hero_sel];
+            open_detail(hero->slug, hero->category, hero->plat);
+        } else if (g_disc_new_n > 0 && g_disc_sel >= 0 && g_disc_sel < g_disc_new_n) {
+            const BsRow *it = &g_disc_new[g_disc_sel];
+            open_detail(it->slug, it->category, it->plat);
+        } else {
+            discover_refresh_live();
+        }
+        return;
+    }
+    if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
+        g_screen = SCR_HOME;
+        g_crumb[0] = 0;
     }
 }
 
@@ -8066,6 +8864,7 @@ static void draw_current(void)
     case SCR_PSP: draw_psp(); break;
     case SCR_PSPB: draw_pspb(); break;
     case SCR_BOOT: draw_boot(); break;
+    case SCR_DISCOVER: draw_discover(); break;
     default: draw_home(); break;
     }
     if (g_help) draw_help();
@@ -8151,6 +8950,9 @@ static void home_activate(int idx)
     switch (it->kind) {
     case HK_CAT:
         open_list(it->cat, it->label);
+        break;
+    case HK_DISCOVER:
+        open_discover();
         break;
     case HK_PSP:
         open_psp();
@@ -8503,6 +9305,9 @@ static void handle_list(void)
     if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
         if (g_list_back == SCR_PSP) {
             open_psp();
+        } else if (g_list_back == SCR_DISCOVER) {
+            g_screen = SCR_DISCOVER;
+            snprintf(g_crumb, sizeof(g_crumb), "Discover");
         } else {
             g_screen = SCR_HOME;
             g_crumb[0] = 0;
@@ -8655,6 +9460,7 @@ static void handle_detail(void)
     if (pressed(SCE_CTRL_CIRCLE) || vbtn == SCE_CTRL_CIRCLE) {
         g_screen = g_detail_return;
         if (g_detail_return == SCR_UPDATES) snprintf(g_crumb, sizeof(g_crumb), "Updates");
+        else if (g_detail_return == SCR_DISCOVER) snprintf(g_crumb, sizeof(g_crumb), "Discover");
         else if (g_list_favs) snprintf(g_crumb, sizeof(g_crumb), "Favorites");
         else if (g_cat == CAT_SEARCH) snprintf(g_crumb, sizeof(g_crumb), "Search: %s", g_query);
         else snprintf(g_crumb, sizeof(g_crumb), "%s", CAT_NAMES[g_cat]);
@@ -10324,6 +11130,7 @@ int main(void)
             case SCR_PSP: handle_psp(); break;
             case SCR_PSPB: handle_pspb(); break;
             case SCR_BOOT: handle_boot(); break;
+            case SCR_DISCOVER: handle_discover(); break;
             default: break;
             }
         }

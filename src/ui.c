@@ -189,29 +189,34 @@ static size_t utf8_next(const char *s)
     return 1;
 }
 
-void ui_clip_copy(char *dst, size_t cap, const char *src, float size, float maxw)
+static void clip_copy_font(int bold, char *dst, size_t cap, const char *src,
+                           float size, float maxw)
 {
     size_t len = 0;
     float w = 0;
     const char *p;
+    int ew;
     if (!dst || cap == 0) return;
     dst[0] = 0;
     if (!src) return;
-    if (ui_text_width(size, src) <= maxw) {
+    if ((bold ? ui_text_width_bold(size, src) : ui_text_width(size, src)) <= maxw) {
         snprintf(dst, cap, "%s", src);
         return;
     }
+    ew = bold ? ui_text_width_bold(size, "...") : ui_text_width(size, "...");
     p = src;
     while (*p) {
         size_t step = utf8_next(p);
         char tmp[8];
         size_t i;
+        int cw;
         if (step >= sizeof(tmp)) break;
         for (i = 0; i < step; i++) tmp[i] = p[i];
         tmp[step] = 0;
-        if (w + ui_text_width(size, tmp) > maxw - ui_text_width(size, "..."))
+        cw = bold ? ui_text_width_bold(size, tmp) : ui_text_width(size, tmp);
+        if (w + (float)cw > maxw - (float)ew)
             break;
-        w += ui_text_width(size, tmp);
+        w += (float)cw;
         if (len + step + 1 >= cap) break;
         memcpy(dst + len, p, step);
         len += step;
@@ -221,11 +226,16 @@ void ui_clip_copy(char *dst, size_t cap, const char *src, float size, float maxw
     if (len + 4 < cap) strcpy(dst + len, "...");
 }
 
+void ui_clip_copy(char *dst, size_t cap, const char *src, float size, float maxw)
+{
+    clip_copy_font(0, dst, cap, src, size, maxw);
+}
+
 void ui_text_clip(float x, float y, float maxw, float size, unsigned int color,
                   const char *text)
 {
     char buf[512];
-    ui_clip_copy(buf, sizeof(buf), text, size, maxw);
+    clip_copy_font(0, buf, sizeof(buf), text, size, maxw);
     ui_text(x, y, size, color, buf);
 }
 
@@ -233,7 +243,7 @@ void ui_text_clip_bold(float x, float y, float maxw, float size, unsigned int co
                        const char *text)
 {
     char buf[512];
-    ui_clip_copy(buf, sizeof(buf), text, size, maxw);
+    clip_copy_font(1, buf, sizeof(buf), text, size, maxw);
     ui_text_bold(x, y, size, color, buf);
 }
 
