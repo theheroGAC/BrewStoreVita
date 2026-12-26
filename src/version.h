@@ -1,7 +1,7 @@
 #ifndef BS_VERSION_H
 #define BS_VERSION_H
 
-#define BS_VERSION "1.09"
+#define BS_VERSION "1.10"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_VITA_PORT "PS Vita"
@@ -13,6 +13,7 @@
 #define BS_FONT_BOLD_PATH BS_APP_DIR "assets/Poppins-SemiBold.ttf"
 #define BS_CA_PATH BS_APP_DIR "assets/cacert.pem"
 #define BS_ICON_PATH BS_APP_DIR "assets/icon0.png"
+#define BS_SEC_ICON_PATH BS_APP_DIR "assets/sections.png"
 #define BS_UPDATER_VPK BS_APP_DIR "assets/updater.vpk"
 
 #define BS_DATA_DIR "ux0:data/BrewStore"

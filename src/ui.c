@@ -8,6 +8,103 @@
 
 #define UI_FONT_SCALE 1.35f
 
+static vita2d_texture *g_bg_tex;
+static vita2d_texture *g_hdr_tex;
+
+static unsigned int clamp_u8(float v)
+{
+    int x = (int)(v + 0.5f);
+    if (x < 0) return 0;
+    if (x > 255) return 255;
+    return (unsigned int)x;
+}
+
+static void ui_bg_init(void)
+{
+    static const int bayer[4][4] = {
+        { 0,  8,  2, 10},
+        {12,  4, 14,  6},
+        { 3, 11,  1,  9},
+        {15,  7, 13,  5}
+    };
+    unsigned int x, y, stride;
+    unsigned char *dp;
+
+    g_bg_tex = vita2d_create_empty_texture_format(
+        256, 144, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    if (g_bg_tex) {
+        vita2d_texture_set_filters(g_bg_tex, SCE_GXM_TEXTURE_FILTER_LINEAR,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+        stride = vita2d_texture_get_stride(g_bg_tex);
+        dp = (unsigned char *)vita2d_texture_get_datap(g_bg_tex);
+        for (y = 0; y < 144; y++) {
+            unsigned int *row = (unsigned int *)(dp + y * stride);
+            float v = (float)y / 143.0f;
+            for (x = 0; x < 256; x++) {
+                float u = (float)x / 255.0f;
+                float t = 0.68f * v + 0.32f * u;
+                float r = 21.0f - 12.0f * t;
+                float g = 29.0f - 16.0f * t;
+                float b = 43.0f - 24.0f * t;
+                float dx1 = (u - 0.84f) * 1.45f;
+                float dy1 = (v - 0.14f);
+                float d1 = sqrtf(dx1 * dx1 + dy1 * dy1) / 0.68f;
+                float dx2 = (u - 0.14f) * 1.45f;
+                float dy2 = (v - 0.86f);
+                float d2 = sqrtf(dx2 * dx2 + dy2 * dy2) / 0.60f;
+                float dith = ((float)bayer[y & 3][x & 3] + 0.5f) / 16.0f - 0.5f;
+                if (d1 < 1.0f) {
+                    float k1 = (1.0f - d1) * (1.0f - d1);
+                    r += 7.0f * k1;
+                    g += 16.0f * k1;
+                    b += 30.0f * k1;
+                }
+                if (d2 < 1.0f) {
+                    float k2 = (1.0f - d2) * (1.0f - d2);
+                    r += 11.0f * k2;
+                    g += 10.0f * k2;
+                    b += 8.0f * k2;
+                }
+                row[x] = RGBA8(clamp_u8(r + dith), clamp_u8(g + dith),
+                               clamp_u8(b + dith), 255);
+            }
+        }
+    }
+
+    g_hdr_tex = vita2d_create_empty_texture_format(
+        8, 56, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    if (g_hdr_tex) {
+        vita2d_texture_set_filters(g_hdr_tex, SCE_GXM_TEXTURE_FILTER_LINEAR,
+                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+        stride = vita2d_texture_get_stride(g_hdr_tex);
+        dp = (unsigned char *)vita2d_texture_get_datap(g_hdr_tex);
+        for (y = 0; y < 56; y++) {
+            unsigned int *row = (unsigned int *)(dp + y * stride);
+            float v = (float)y / 55.0f;
+            for (x = 0; x < 8; x++) {
+                float dith = ((float)bayer[y & 3][x & 3] + 0.5f) / 16.0f - 0.5f;
+                float r = 27.0f - 12.0f * v;
+                float g = 37.0f - 16.0f * v;
+                float b = 52.0f - 22.0f * v;
+                row[x] = RGBA8(clamp_u8(r + dith), clamp_u8(g + dith),
+                               clamp_u8(b + dith), 255);
+            }
+        }
+    }
+}
+
+static void ui_bg_exit(void)
+{
+    if (g_bg_tex) {
+        vita2d_free_texture(g_bg_tex);
+        g_bg_tex = NULL;
+    }
+    if (g_hdr_tex) {
+        vita2d_free_texture(g_hdr_tex);
+        g_hdr_tex = NULL;
+    }
+}
+
 static float fs(float size)
 {
     return size * UI_FONT_SCALE;
@@ -17,11 +114,13 @@ int ui_init(void)
 {
     if (ftext_init(BS_FONT_PATH, BS_FONT_BOLD_PATH) != 0) return -1;
     ui_icons_init();
+    ui_bg_init();
     return 0;
 }
 
 void ui_exit(void)
 {
+    ui_bg_exit();
     ui_icons_exit();
     ftext_exit();
 }
@@ -68,6 +167,11 @@ void ui_round_border(float x, float y, float w, float h, float r, float bw,
                       r - bw > 0 ? r - bw : 0, fill);
 }
 
+unsigned int ui_alpha(unsigned int color, unsigned int alpha)
+{
+    return (color & 0x00FFFFFFu) | ((alpha & 0xFFu) << 24);
+}
+
 static unsigned int mix(unsigned int a, unsigned int b, float t)
 {
     unsigned int aa = (a >> 24) & 0xFF, ab = (a >> 16) & 0xFF,
@@ -90,9 +194,9 @@ void ui_vgrad(float x, float y, float w, float h,
         ui_rect(x, y, w, h, top);
         return;
     }
-    bands = (int)(h / 6.0f);
+    bands = (int)(h / 2.0f);
     if (bands < 2) bands = 2;
-    if (bands > 90) bands = 90;
+    if (bands > 140) bands = 140;
     for (i = 0; i < bands; i++) {
         float t = (float)i / (float)(bands - 1);
         ui_rect(x, y + h * t, w, h / bands + 1.0f, mix(top, bottom, t));
@@ -344,6 +448,34 @@ void ui_texture(vita2d_texture *tex, float x, float y, float w, float h,
     vita2d_draw_texture_tint_scale(tex, x + (w - tw * scale) * 0.5f,
                                    y + (h - th * scale) * 0.5f,
                                    scale, scale, tint);
+}
+
+void ui_texture_part(vita2d_texture *tex, float sx, float sy, float sw, float sh,
+                     float x, float y, float w, float h, unsigned int tint)
+{
+    if (!tex || sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
+    if (vita2d_pool_free_space() < 1024) return;
+    vita2d_draw_texture_tint_part_scale(tex, x, y, sx, sy, sw, sh,
+                                        w / sw, h / sh, tint);
+}
+
+void ui_draw_bg(void)
+{
+    if (g_bg_tex && vita2d_pool_free_space() >= 1024)
+        vita2d_draw_texture_scale(g_bg_tex, 0.0f, 0.0f,
+                                  UI_W / 256.0f, UI_H / 144.0f);
+    else
+        ui_rect(0, 0, UI_W, UI_H, C_BG);
+}
+
+void ui_draw_hdr_bg(float h)
+{
+    if (h <= 0) return;
+    if (g_hdr_tex && vita2d_pool_free_space() >= 1024)
+        vita2d_draw_texture_scale(g_hdr_tex, 0.0f, 0.0f,
+                                  UI_W / 8.0f, h / 56.0f);
+    else
+        ui_rect(0, 0, UI_W, h, C_PANEL);
 }
 
 float ui_button_hint(float x, float y, int kind, const char *label,

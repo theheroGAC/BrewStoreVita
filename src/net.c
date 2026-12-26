@@ -527,6 +527,8 @@ int bs_net_fetch_cancel(const char *url, char *buf, unsigned long cap,
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
     hdr = curl_slist_append(hdr, "Accept: text/html,application/xhtml+xml,*/*;q=0.8");
     hdr = curl_slist_append(hdr, "Accept-Language: en-US,en;q=0.9,it;q=0.8");
+    hdr = curl_slist_append(hdr, "Cache-Control: no-cache");
+    hdr = curl_slist_append(hdr, "Pragma: no-cache");
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdr);
     rc = curl_easy_perform(c);
     if (http_code)

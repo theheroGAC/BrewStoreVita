@@ -30,7 +30,7 @@ int bs_pins_set_ignored(BsPin *pins, int *n, int max,
 const char *bs_tier1_slug(const BsPin *pins, int n_pins,
                           const char *title_id);
 
-#define BS_INDEX_MAX 2048
+#define BS_INDEX_MAX 3072
 
 int bs_index_save(const char *path, const BsRow *rows, int n, long now_unix,
                   int complete);

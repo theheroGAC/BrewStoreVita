@@ -44,7 +44,7 @@ $(BUILD)/updater_eboot.bin: $(BUILD)/updater.elf
 	$(TOOLCHAIN)/vita-make-fself.exe -s -a 0x2808000000000000 $(BUILD)/updater.velf $@
 
 $(BUILD)/updater_param.sfo: Makefile src/version.h
-	$(TOOLCHAIN)/vita-mksfoex.exe -s TITLE_ID=BREWSUPDT -s APP_VER=01.09 -s VERSION=01.09 -d ATTRIBUTE2=12 "BrewStore Updater" $@
+	$(TOOLCHAIN)/vita-mksfoex.exe -s TITLE_ID=BREWSUPDT -s APP_VER=01.10 -s VERSION=01.10 -d ATTRIBUTE2=12 "BrewStore Updater" $@
 
 $(BUILD)/updater.vpk: $(BUILD)/updater_eboot.bin $(BUILD)/updater_param.sfo sce_sys/icon0.png
 	$(TOOLCHAIN)/vita-pack-vpk.exe -s $(BUILD)/updater_param.sfo -b $(BUILD)/updater_eboot.bin \
@@ -59,9 +59,9 @@ $(BUILD)/eboot.bin: $(BUILD)/$(TARGET).elf
 	$(TOOLCHAIN)/vita-make-fself.exe -s -a 0x2808000000000000 $(BUILD)/$(TARGET).velf $@
 
 sce_sys/param.sfo: Makefile src/version.h
-	$(TOOLCHAIN)/vita-mksfoex.exe -s TITLE_ID=$(TITLEID) -s APP_VER=01.09 -s VERSION=01.09 -d ATTRIBUTE2=12 "$(TITLE)" $@
+	$(TOOLCHAIN)/vita-mksfoex.exe -s TITLE_ID=$(TITLEID) -s APP_VER=01.10 -s VERSION=01.10 -d ATTRIBUTE2=12 "$(TITLE)" $@
 
-$(TARGET).vpk: $(BUILD)/eboot.bin $(BUILD)/updater.vpk sce_sys/param.sfo assets/Poppins-Regular.ttf assets/Poppins-SemiBold.ttf assets/cacert.pem sce_sys/icon0.png sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/template.xml
+$(TARGET).vpk: $(BUILD)/eboot.bin $(BUILD)/updater.vpk sce_sys/param.sfo assets/Poppins-Regular.ttf assets/Poppins-SemiBold.ttf assets/cacert.pem assets/sections.png sce_sys/icon0.png sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/template.xml
 	$(TOOLCHAIN)/vita-pack-vpk.exe -s sce_sys/param.sfo -b $(BUILD)/eboot.bin \
 		-a sce_sys/icon0.png=sce_sys/icon0.png \
 		-a sce_sys/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png \
@@ -70,6 +70,7 @@ $(TARGET).vpk: $(BUILD)/eboot.bin $(BUILD)/updater.vpk sce_sys/param.sfo assets/
 		-a assets/Poppins-Regular.ttf=assets/Poppins-Regular.ttf \
 		-a assets/Poppins-SemiBold.ttf=assets/Poppins-SemiBold.ttf \
 		-a assets/cacert.pem=assets/cacert.pem \
+		-a assets/sections.png=assets/sections.png \
 		-a assets/icon0.png=assets/icon0.png \
 		-a $(BUILD)/updater.vpk=assets/updater.vpk \
 		$(TARGET).vpk

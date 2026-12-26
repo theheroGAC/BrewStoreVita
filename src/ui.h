@@ -69,6 +69,7 @@ void ui_shadow(float x, float y, float w, float h, float r, unsigned int alpha);
 void ui_line(float x0, float y0, float x1, float y1, unsigned int color);
 void ui_spinner(float cx, float cy, float radius, unsigned int color, float phase);
 void ui_dot(float cx, float cy, float radius, unsigned int color);
+unsigned int ui_alpha(unsigned int color, unsigned int alpha);
 
 void ui_text(float x, float y, float size, unsigned int color, const char *text);
 void ui_text_bold(float x, float y, float size, unsigned int color, const char *text);
@@ -101,6 +102,10 @@ void ui_pill(float x, float y, float h, unsigned int fg, unsigned int bg,
 float ui_pill_width(float h, const char *text);
 void ui_texture(vita2d_texture *tex, float x, float y, float w, float h,
                 unsigned int tint);
+void ui_texture_part(vita2d_texture *tex, float sx, float sy, float sw, float sh,
+                     float x, float y, float w, float h, unsigned int tint);
+void ui_draw_bg(void);
+void ui_draw_hdr_bg(float h);
 float ui_key_hint(float x, float y, const char *key, const char *label,
                   unsigned int key_color);
 
